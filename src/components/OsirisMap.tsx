@@ -4,19 +4,38 @@ import { buildGeometry, closeRing, drawReducer, initialDrawState, measure, type 
 import { useEffect, useRef, useState, useCallback, memo } from 'react';
 import * as maplibregl from 'maplibre-gl';
 import { installTerrainTileProtocol } from '@/lib/terrain-tiles';
-import { createSatelliteLayer, parseColor, type SatPoint } from '@/lib/satellite-layer';
+import { CLOUDS_ATTRIBUTION, CLOUDS_CREDIT, CLOUDS_LAYER, frameTime } from '@/lib/live-clouds';
+import { createCloudLayer } from '@/lib/live-clouds-layer';
+import { WIND_ATTRIBUTION } from '@/lib/wind-layer';
+import { attachOi, type OiGlobe, type OiHover } from '@/lib/oi/globe';
+import { attachHighlights, type Highlighter } from '@/lib/oi/highlights';
+import { attachNetIntelArcs, type NetIntelArcs } from '@/lib/net-intel-arcs';
+import type { Highlight } from '@/lib/oi/assist/tools';
+import { createSatelliteLayer, parseColor, SAT_MAX_ZOOM, type SatPoint } from '@/lib/satellite-layer';
 import { MAP_DEFAULTS, MAP_PALETTE_KEYS, readMapPalette, satColorFor, type MapPalette } from '@/lib/map-palette';
 import { STYLE_EVENT } from '@/lib/style-tokens';
 import { arrivalBeacons } from '@/lib/malware-intel';
+import { ALERT_KINDS, timeAgo, type AlertKind } from '@/lib/alert-digest';
 import SatelliteCard, { type SatelliteDetail } from '@/components/SatelliteCard';
+import AircraftCard, { type AircraftMapState, type AircraftSelection } from '@/components/AircraftCard';
+import type { SatState } from '@/lib/orbit';
+import { orbitUrl, readEphemeris } from '@/lib/satellite-live';
 import CctvPreviews, { type PreviewCamera } from '@/components/CctvPreviews';
 import MapControls from '@/components/MapControls';
+import WindBar from '@/components/WindBar';
+import RainBar from '@/components/RainBar';
+import { DOCK } from '@/components/TimeBox';
 import LiveNewsPreviews, { type PreviewFeed } from '@/components/LiveNewsPreviews';
 import { attachTerrain, type TerrainStatus } from '@/lib/map-terrain';
 import type { LocalFeatureCollection } from '@/lib/local-geo-api';
 import { LOCAL_LAYER_SUFFIXES, localRenderLayers } from '@/lib/local-layer-render';
 
 import { applyMapProjection } from '@/lib/map-projection';
+import { attachTransit, type TransitStatus } from '@/lib/transit-layer';
+import { installReliefProtocol } from '@/lib/lidar/relief-tiles';
+import { BASEMAP_PROTOCOL, basemapRequestUrl, basemapTileLoader } from '@/lib/basemap/tile-backup';
+import { syncLidarLayers } from '@/lib/lidar/map-layers';
+import type { LidarMapOverlay } from '@/lib/lidar/store';
 
 /** The catalogue fields the satellite layer and its popup actually read. */
 interface SatelliteRow {
@@ -31,24 +50,80 @@ interface SatelliteRow {
 }
 import 'maplibre-gl/dist/maplibre-gl.css';
 
+/**
+ * Layers with their own click handlers. The satellite pick and the transit
+ * vehicles defer to these, and to nothing else: the basemap, the night shade
+ * and other fills are not click targets.
+ */
+const CLICKABLE_LAYERS: ReadonlySet<string> = new Set(['conflict-icons','cctv-dots','eq-circles','fires-heat',
+  'gdelt-dots','weather-dots','infra-dots','maritime-dots','choke-dots','news-dots',
+  'balloon-dots','rad-dots','ship-dots','sweep-device-dots','scan-targets-dots',
+  'sdk-sea','sdk-air','sdk-intel','malware-dots','cyber-heads','gdelt-events-dots',
+  'cf-outage-dots','cf-attack-dots','flight-dots','military-dots','jet-dots','private-dots','alert-pin-dots',
+  'transit-coverage-dots','fl-commercial','fl-private','fl-jets','fl-military','sel-ac-icon']);
+
+/** The aircraft layers, their icons and the palette colour each is drawn in. */
+const FLIGHT_LAYERS: Record<string, [icon: string, colour: 'flightCivil' | 'flightPrivate' | 'flightGov' | 'flightMilitary']> = {
+  'fl-commercial': ['plane-cyan', 'flightCivil'],
+  'fl-private': ['plane-green', 'flightPrivate'],
+  'fl-jets': ['plane-pink', 'flightGov'],
+  'fl-military': ['plane-red', 'flightMilitary'],
+};
+
+/** Where a click on an aircraft takes the camera: close enough to see the ground it is crossing. */
+const AIRCRAFT_FLIGHT_MIN_ZOOM = 7;
+const AIRCRAFT_FLIGHT_MAX_ZOOM = 10;
+
+/**
+ * The selected aircraft's own layers: a ring and its live marker. Added the
+ * first time an aircraft is selected, on top of everything else.
+ */
+function ensureAircraftLayers(map: maplibregl.Map) {
+  if (!map.getSource('sel-ac-point')) map.addSource('sel-ac-point', { type: 'geojson', data: EMPTY_FC });
+  if (!map.getLayer('sel-ac-ring')) {
+    map.addLayer({ id: 'sel-ac-ring', type: 'circle', source: 'sel-ac-point',
+      paint: { 'circle-radius': 14, 'circle-color': 'rgba(0,0,0,0)', 'circle-stroke-width': 1.5, 'circle-stroke-color': '#00e5ff' } });
+  }
+  if (!map.getLayer('sel-ac-icon')) {
+    map.addLayer({ id: 'sel-ac-icon', type: 'symbol', source: 'sel-ac-point', layout: {
+      'icon-image': 'plane-cyan', 'icon-size': 1.25, 'icon-rotate': ['get', 'heading'],
+      'icon-rotation-alignment': 'map', 'icon-allow-overlap': true, 'icon-ignore-placement': true,
+    } });
+  }
+}
+
+/*
+ * Where a satellite click takes the camera. From world view it comes in to
+ * about a continent, so the track is seen crossing the region; it never goes
+ * so close that a geostationary marker (drawn 2,500 km up) ends up behind the
+ * camera.
+ */
+const SAT_FLIGHT_MIN_ZOOM = 3;
+const SAT_FLIGHT_MAX_ZOOM = 4.5;
+/** A first live fix later than this leaves the camera alone: the operator may have moved on. */
+const SAT_FLIGHT_REDIRECT_MS = 3000;
+
 interface OsirisMapProps {
   data: any;
   activeLayers: Record<string, boolean>;
   onEntityClick?: (entity: any) => void;
   onMouseCoords?: (coords: { lat: number; lng: number }) => void;
   onRightClick?: (coords: { lat: number; lng: number }) => void;
-  onViewStateChange?: (vs: {
-    zoom: number;
-    latitude: number;
-    longitude: number;
-    bounds: { west: number; south: number; east: number; north: number };
-  }) => void;
-  flyToLocation?: { lat: number; lng: number; zoom?: number; ts: number } | null;
+  onViewStateChange?: (vs: { zoom: number; latitude: number; longitude: number; bounds: { west: number; south: number; east: number; north: number } }) => void;
+  /** `alertId` also opens that Live Alert's pin once the camera arrives.
+   *  `duration` overrides the default 2 s flight. */
+  flyToLocation?: { lat: number; lng: number; zoom?: number; alertId?: string; duration?: number; ts: number } | null;
+  /** Fires once, when the map has drawn its first complete frame. */
+  onReady?: () => void;
+  /** Which Live Alerts to pin — the reports the feed is showing. Null pins them all. */
+  alertPinIds?: string[] | null;
   projection?: 'mercator' | 'globe';
   terrainEnabled?: boolean;
   terrainRetry?: number;
   terrainFocus?: number;
   onTerrainStatusChange?: (status: TerrainStatus) => void;
+  /** Turns a layer off, from the power button on its box (Wind, Rain). */
+  onLayerOff?: (key: string) => void;
 
   mapStyle?: string;
   sweepData?: any;
@@ -58,6 +133,8 @@ interface OsirisMapProps {
   drawnPolygons?: Array<{ id: string; name: string; geojson: GeoJSON.Feature<GeoJSON.Polygon | GeoJSON.LineString>; color: string }>;
   arcgisLayers?: Array<{ id: string; title: string; geojson: any; color?: string; opacity?: number }>;
   localLayers?: Array<{ id: string; name: string; geojson: LocalFeatureCollection }>;
+  /** ArcGIS panel terrain tools: lidar relief, the field workbench and the profile line. */
+  lidar?: LidarMapOverlay | null;
   /** Active draw mode, or null when not drawing. */
   drawMode?: DrawMode | null;
   onDrawProgress?: (p: DrawProgress | null) => void;
@@ -69,6 +146,8 @@ interface OsirisMapProps {
   drawCommand?: { action: DrawAction["type"]; seq: number } | null;
   onDrawComplete?: (result: DrawResult) => void;
   onMapCenter?: (coords: { lat: number; lng: number; bounds?: { west: number; south: number; east: number; north: number } }) => void;
+  /** What the Live Transit layer can see, for the layer panel; null while it is off. */
+  onTransitStatus?: (status: TransitStatus | null) => void;
   /** Active turn-by-turn route drawn as a line with origin/destination pins. */
   route?: {
     geometry: { type: 'LineString'; coordinates: [number, number][] };
@@ -89,6 +168,18 @@ interface OsirisMapProps {
   navigating?: boolean;
   /** Corroborated endpoint airports for watched aircraft, keyed by icao24. */
   aircraftAirports?: Record<string, Array<{ icao: string; iata?: string; city?: string; lat: number; lng: number }>>;
+  /** Hands the page OI's globe layer, so a run draws without re-rendering the map. Null when it goes. */
+  onOiGlobe?: (globe: OiGlobe | null) => void;
+  /** A piece of OI's analysis was clicked: an arc ("link:<id>") or a point ("a:<actor>", "e:<event>"…); null for empty map. */
+  onOiSelect?: (key: string | null) => void;
+  /** The pointer is over a piece of OI's analysis, or has left it. */
+  onOiHover?: (hover: OiHover | null) => void;
+  /** OI's camera started or stopped following the run. */
+  onOiFollow?: (following: boolean) => void;
+  /** What OI Assist has marked on the map: found things, named places, a searched area. */
+  oiHighlight?: Highlight | null;
+  /** The cameras open on the camera wall, in their order there: each is ringed and numbered as its tile is. */
+  pickedCameras?: { id: string; lat: number; lng: number }[];
 }
 
 function computeSolarTerminator(): [number, number][] {
@@ -111,16 +202,74 @@ function computeSolarTerminator(): [number, number][] {
   return points;
 }
 
+const EMPTY_FC = { type: 'FeatureCollection' as const, features: [] };
+const NO_CAMERAS: { id: string; lat: number; lng: number }[] = [];
+
+/** A colour, or an expression for one, as addLayer takes it. */
+type LayerColor = NonNullable<Extract<Parameters<maplibregl.Map['addLayer']>[0], { type: 'circle' }>['paint']>['circle-color'];
+
+/** A Live Alerts report as /api/news sends it — only the fields a pin reads. */
+interface PinnedReport {
+  id: string;
+  alert_kind?: string;
+  title: string;
+  source_name: string;
+  lean?: string | null;
+  published: string;
+  link?: string | null;
+  coords?: [number, number] | null;
+  place?: { name: string; label: string; precision: string } | null;
+  media?: { kind?: string; video?: string | null; thumb?: string | null; duration?: string | null } | null;
+}
+
+/** A report posted this recently gets the pulsing ring. */
+const ALERT_FRESH_MS = 15 * 60_000;
+
+/** Two right-clicks count as one double right-click this close in time… */
+const DOUBLE_RIGHT_MS = 500;
+/** …and this close on screen, so a second click elsewhere starts afresh. */
+const DOUBLE_RIGHT_SLOP_PX = 12;
+
+/** What a pin carries: flat, as map feature properties must be. */
+interface AlertPinProps {
+  id: string;
+  kind: AlertKind;
+  /** Reports pinned to this same place, this one included. */
+  stack: number;
+  /** Posted in the last quarter of an hour. */
+  fresh: boolean;
+  title: string;
+  source_name: string;
+  lean: string;
+  published: string;
+  link: string;
+  place_name: string;
+  place_label: string;
+  precision: string;
+  media_kind: string;
+  video: string;
+  thumb: string;
+  duration: string;
+}
+
+interface AlertPinFeature {
+  type: 'Feature';
+  geometry: { type: 'Point'; coordinates: [number, number] };
+  properties: AlertPinProps;
+}
+
 function htmlEsc(value: unknown): string {
   return String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
-const EMPTY_FC = { type: 'FeatureCollection' as const, features: [] };
-
-function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightClick, onViewStateChange, flyToLocation, projection = 'globe', terrainEnabled = false, terrainRetry = 0, terrainFocus = 0, onTerrainStatusChange, mapStyle = 'dark', sweepData, scanTargets = [], demoMode = false, theme = 'core', drawnPolygons = [], arcgisLayers = [], localLayers = [], drawMode = null, onDrawComplete, onDrawProgress, onDrawCancel, drawCommand = null, onMapCenter, route = null, userLocation = null, followUser = false, onFollowInterrupt, navigating = false, aircraftAirports = {} }: OsirisMapProps) {
+function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightClick, onViewStateChange, onReady, flyToLocation, alertPinIds = null, projection = 'globe', terrainEnabled = false, terrainRetry = 0, terrainFocus = 0, onTerrainStatusChange, onLayerOff, mapStyle = 'dark', sweepData, scanTargets = [], demoMode = false, theme = 'core', drawnPolygons = [], arcgisLayers = [], localLayers = [], lidar = null, drawMode = null, onDrawComplete, onDrawProgress, onDrawCancel, drawCommand = null, onMapCenter, onTransitStatus, route = null, userLocation = null, followUser = false, onFollowInterrupt, navigating = false, aircraftAirports = {}, onOiGlobe, onOiSelect, onOiHover, onOiFollow, oiHighlight = null, pickedCameras = NO_CAMERAS }: OsirisMapProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
   const popupRef = useRef<maplibregl.Popup | null>(null);
+  /* The Live Alert pins currently drawn, and the opener for one of them, so
+     the feed's locate button can land on a pin and open it. */
+  const alertPinsRef = useRef<AlertPinFeature[]>([]);
+  const openAlertPinRef = useRef<((id: string) => void) | null>(null);
   const [mapReady, setMapReady] = useState(false);
 
   // Do not replay an earlier explicit zoom request after theme/retry remounts.
@@ -135,11 +284,27 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
   const [palette, setPalette] = useState<MapPalette>(MAP_DEFAULTS);
   const paletteRef = useRef(palette);
   useEffect(() => { paletteRef.current = palette; }, [palette]);
+  const onReadyRef = useRef(onReady);
+  useEffect(() => { onReadyRef.current = onReady; }, [onReady]);
   const prevDrawnPolygonsRef = useRef<string[]>([]);
   const prevArcgisLayersRef = useRef<string[]>([]);
   const prevLocalLayersRef = useRef<string[]>([]);
   const localLayerHandlersRef = useRef<Record<string, (event: maplibregl.MapLayerMouseEvent) => void>>({});
+  const prevLidarRef = useRef<LidarMapOverlay | null>(null);
   const satLayerRef = useRef<ReturnType<typeof createSatelliteLayer> | null>(null);
+  const cloudLayerRef = useRef<ReturnType<typeof createCloudLayer> | null>(null);
+  const onOiGlobeRef = useRef(onOiGlobe);
+  const onOiSelectRef = useRef(onOiSelect);
+  const onOiHoverRef = useRef(onOiHover);
+  const onOiFollowRef = useRef(onOiFollow);
+  const oiGlobeRef = useRef<OiGlobe | null>(null);
+  const netArcsRef = useRef<NetIntelArcs | null>(null);
+  useEffect(() => {
+    onOiGlobeRef.current = onOiGlobe;
+    onOiSelectRef.current = onOiSelect;
+    onOiHoverRef.current = onOiHover;
+    onOiFollowRef.current = onOiFollow;
+  }, [onOiGlobe, onOiSelect, onOiHover, onOiFollow]);
   // pick() returns an index into the array last handed to setPoints, so the
   // matching catalogue rows are kept in the same order to resolve it.
   const satRowsRef = useRef<SatelliteRow[]>([]);
@@ -149,20 +314,71 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
    *  re-polled and re-filtered; the id does not, so it is what identifies the
    *  selection across a refresh and what discards a late orbit reply. */
   const satSelectedIdRef = useRef<string | null>(null);
-  /** When the catalogue positions were propagated for, so an orbit can be drawn
-   *  around the marker rather than around the moment it was clicked. */
-  const satEpochRef = useRef<number | null>(null);
+  /** The flight to a clicked satellite: when it started and the zoom it is
+   *  heading for, so the first live fix can finish it on the satellite. */
+  const satFlightRef = useRef<{ at: number; zoom: number } | null>(null);
   const [selectedSat, setSelectedSat] = useState<SatelliteDetail | null>(null);
 
-  /** Drops the selection: the ring, the orbit track and the readout together.
-   *  Leaving any one of them behind is what made a closed popup look like a
-   *  still-selected satellite. */
+  /** Each second's live fix: the marker goes where the satellite is now, not
+   *  where the catalogue last put it. The first fix also finishes the flight
+   *  there, since the catalogue position can be minutes old. */
+  const onSatLive = useCallback((s: SatState) => {
+    const idx = satPickedRef.current;
+    if (idx !== null) satLayerRef.current?.movePoint(idx, s);
+    const flight = satFlightRef.current;
+    satFlightRef.current = null;
+    const map = mapRef.current;
+    if (flight && map && performance.now() - flight.at < SAT_FLIGHT_REDIRECT_MS) {
+      map.easeTo({ center: [s.lng, s.lat], zoom: flight.zoom, duration: 900 });
+    }
+  }, []);
+
+  const [selectedAircraft, setSelectedAircraft] = useState<AircraftSelection | null>(null);
+  /** The flight to a clicked aircraft, so its first live fix can finish it where the aircraft really is. */
+  const acFlightRef = useRef<{ at: number; zoom: number } | null>(null);
+  /** Selects an aircraft: its own live marker takes over from the feed's, which would sit where the feed last put it. */
+  const selectAircraft = useCallback((sel: AircraftSelection, icon: string, featureId: unknown) => {
+    const map = mapRef.current;
+    if (!map) return;
+    ensureAircraftLayers(map);
+    map.setLayoutProperty('sel-ac-icon', 'icon-image', icon);
+    map.setPaintProperty('sel-ac-ring', 'circle-stroke-color', sel.color);
+    for (const id of Object.keys(FLIGHT_LAYERS)) {
+      if (map.getLayer(id)) map.setFilter(id, ['!=', ['get', 'icao24'], featureId as string]);
+    }
+    setSelectedAircraft(sel);
+  }, []);
+  const clearAircraft = useCallback(() => {
+    setSelectedAircraft(null);
+    const map = mapRef.current;
+    if (!map) return;
+    for (const id of Object.keys(FLIGHT_LAYERS)) if (map.getLayer(id)) map.setFilter(id, null);
+    (map.getSource('sel-ac-point') as maplibregl.GeoJSONSource | undefined)?.setData(EMPTY_FC);
+  }, []);
+  /** Each second from the card: the aircraft where it is now. */
+  const onAircraftMap = useCallback((st: AircraftMapState) => {
+    const map = mapRef.current;
+    const point = map?.getSource('sel-ac-point') as maplibregl.GeoJSONSource | undefined;
+    if (!point) return;
+    // The feed's position can be minutes old: the first live fix finishes the flight on the aircraft.
+    const flight = acFlightRef.current;
+    if (flight && st.live) {
+      acFlightRef.current = null;
+      if (performance.now() - flight.at < SAT_FLIGHT_REDIRECT_MS + 1000) map!.easeTo({ center: [st.lng, st.lat], zoom: flight.zoom, duration: 900 });
+    }
+    point.setData({ type: 'FeatureCollection', features: [{
+      type: 'Feature', properties: { heading: st.trackDeg ?? 0 }, geometry: { type: 'Point', coordinates: [st.lng, st.lat] },
+    }] });
+  }, []);
+
+  /** Drops the selection: the ring and the readout together. Leaving one of
+   *  them behind is what made a closed popup look like a still-selected
+   *  satellite. */
   const clearSat = useCallback(() => {
     if (satPickedRef.current === null && satSelectedIdRef.current === null) return;
     satPickedRef.current = null;
     satSelectedIdRef.current = null;
     satLayerRef.current?.setSelected(null);
-    satLayerRef.current?.setOrbit(null);
     setSelectedSat(null);
   }, []);
   const drawingCoordsRef = useRef<number[][]>([]);
@@ -254,25 +470,37 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
   useEffect(() => {
     if (!containerRef.current || mapRef.current) return;
     
-    // Select basemap style
-    const styleUrl = 'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json';
+    /* CARTO's Dark Matter over the OpenStreetMap world map, from our own tile
+       server through /api/basemap. CARTO, the previous source, refuses
+       osirisai.live; its cached tiles stand in when our server can't deliver. */
+    const origin = window.location.origin;
+    const styleUrl = `${origin}/api/basemap/style`;
 
     const container = containerRef.current;
     maplibregl.setWorkerUrl(`/vendor/maplibre/${maplibregl.getVersion()}/maplibre-gl-worker.mjs`);
+    maplibregl.addProtocol(BASEMAP_PROTOCOL, basemapTileLoader());
+    /* Open on the whole globe, turned to the viewer's side of it. The UTC
+       offset is a free, instant stand-in for longitude (15° an hour), so the
+       fly-in to their city after the splash is a dive, not a spin round the
+       planet. This used to open on Bulgaria at zoom 6.5 for everyone. */
+    const facingLng = Math.max(-180, Math.min(180, -new Date().getTimezoneOffset() / 4));
     const baseOptions = {
       container,
       style: styleUrl,
-      center: [25.48, 42.70] as [number, number], zoom: 6.5, minZoom: 1.5, maxZoom: 18,
-      attributionControl: false as const,
+      center: [facingLng, 20] as [number, number], zoom: 1.8, minZoom: 1.5, maxZoom: 18,
+      /* The basemap is drawn from OpenStreetMap, and the places on it
+         are searched and named through OpenStreetMap too. Both have to be
+         credited on the map itself (issue #16). It is collapsed by default so
+         it costs a corner icon, not the view. */
+      attributionControl: {
+        compact: true,
+        // The style credits the map's makers and OSM; this credits where search
+        // results and place names come from: Wikipedia, Wikidata, and GeoNames' list (CC BY 4.0).
+        customAttribution: 'Places: <a href="https://www.wikipedia.org/" target="_blank" rel="noopener noreferrer">Wikipedia</a>, <a href="https://www.wikidata.org/" target="_blank" rel="noopener noreferrer">Wikidata</a>, <a href="https://www.geonames.org/" target="_blank" rel="noopener noreferrer">GeoNames</a> (CC BY 4.0)',
+      } as const,
       maxPitch: 85,
-      transformRequest: (url: string) => {
-        // Route all CARTO CDN requests through the internal Next.js proxy API
-        if (url.includes('cartocdn.com')) {
-          const baseUrl = typeof window !== 'undefined' ? window.location.origin : '';
-          return { url: `${baseUrl}/api/proxy-tiles?url=${encodeURIComponent(url)}` };
-        }
-        return { url };
-      },
+      // Basemap tiles load from our tile server, or from CARTO's cached copy when it can't deliver.
+      transformRequest: (url: string) => ({ url: basemapRequestUrl(url, origin) }),
     };
 
     // MapLibre asks for a high-performance WebGL2 context and throws outright if it
@@ -305,7 +533,12 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
 
     map.on('load', () => {
       mapRef.current = map;
-      
+
+      /* Measure the container once the layout has settled. The constructor
+         may have read it before it had a size, and a map that starts at the
+         400x300 fallback never recovers on its own. */
+      map.resize();
+
       // Theme colors
       const isGhost = theme === 'ghost';
       const phantomPurple = '#B388FF';
@@ -335,7 +568,7 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
       createDot(map, 'dot-fire', isGhost ? phantomPurple : '#E65100', 10);
       createDot(map, 'dot-cctv', cameraColor, 10);
 
-      const sources = ['flights','military','jets','private-fl','satellites','earthquakes','gdelt','day-night','cctv','fires','weather','infrastructure','maritime','maritime-choke','maritime-ships','live-news','conflict-zones', 'war-alerts-targets', 'war-alerts-lines', 'balloons', 'radiation', 'ip-sweep-devices', 'ip-sweep-pulse', 'ip-sweep-connections', 'scan-targets', 'sdk-entities', 'sdk-links', 'malware-nodes', 'malware-new', 'network-mesh', 'cyber-arcs', 'cyber-heads', 'cyber-impacts', 'gdelt-events', 'cf-outages', 'cf-attacks'];
+      const sources = ['flights','military','jets','private-fl','satellites','earthquakes','gdelt','day-night','cctv','fires','weather','infrastructure','maritime','maritime-choke','maritime-ships','live-news','conflict-zones', 'war-alerts-targets', 'war-alerts-lines', 'balloons', 'radiation', 'ip-sweep-devices', 'ip-sweep-pulse', 'ip-sweep-connections', 'scan-targets', 'sdk-entities', 'sdk-links', 'malware-nodes', 'malware-new', 'cyber-heads', 'gdelt-events', 'cf-outages', 'cf-attacks', 'alert-pins', 'cctv-picked'];
       sources.forEach(s => map.addSource(s, { type: 'geojson', data: EMPTY_FC }));
 
       // ── FLIGHT ROUTE VISUALIZATION SOURCES & LAYERS ──
@@ -369,7 +602,7 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
         'icon-allow-overlap': true,
         'text-field': ['get','label'],
         'text-size': ['interpolate',['linear'],['zoom'], 1,7, 4,9, 8,11],
-        'text-font': ['Open Sans Bold'],
+        'text-font': ['Noto Sans Bold'],
         'text-offset': [0, 1.4],
         'text-allow-overlap': false,
       }, paint: {
@@ -388,7 +621,7 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
         'circle-opacity': 0.55, 'circle-blur': 0.3, 'circle-stroke-width': 1, 'circle-stroke-color': '#F9A825', 'circle-stroke-opacity': 0.25,
       }});
       map.addLayer({ id: 'eq-label', type: 'symbol', source: 'earthquakes', filter: ['>=',['get','magnitude'],4.5], layout: {
-        'text-field': ['concat','M',['to-string',['get','magnitude']]], 'text-size': 9, 'text-font': ['Open Sans Regular'], 'text-offset': [0,1.5],
+        'text-field': ['concat','M',['to-string',['get','magnitude']]], 'text-size': 9, 'text-font': ['Noto Sans Regular'], 'text-offset': [0,1.5],
       }, paint: { 'text-color': '#F9A825', 'text-halo-color': '#000', 'text-halo-width': 1 }});
 
       // Fires — burnt sienna
@@ -410,9 +643,19 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
       }});
       // CCTV — labels at zoom 10+
       map.addLayer({ id: 'cctv-label', type: 'symbol', source: 'cctv', minzoom: 10, layout: {
-        'text-field': ['get','name'], 'text-size': 9, 'text-font': ['Open Sans Regular'],
+        'text-field': ['get','name'], 'text-size': 9, 'text-font': ['Noto Sans Regular'],
         'text-offset': [0, 1.8], 'text-max-width': 12, 'text-allow-overlap': false,
       }, paint: { 'text-color': cameraColor, 'text-halo-color': '#000000', 'text-halo-width': 1.5, 'text-opacity': 0.8 }});
+      // CCTV — the cameras open on the camera wall: a ring, and the number of their tile
+      const picked = bootStyle.getPropertyValue('--gold-primary').trim() || '#D4AF37';
+      map.addLayer({ id: 'cctv-picked-ring', type: 'circle', source: 'cctv-picked', paint: {
+        'circle-radius': ['interpolate',['linear'],['zoom'], 1,7, 5,9, 10,13, 14,17],
+        'circle-color': 'rgba(0,0,0,0)', 'circle-stroke-width': 2, 'circle-stroke-color': picked,
+      }});
+      map.addLayer({ id: 'cctv-picked-slot', type: 'symbol', source: 'cctv-picked', layout: {
+        'text-field': ['to-string', ['get','slot']], 'text-size': 11, 'text-font': ['Noto Sans Regular'],
+        'text-offset': [0, -1.6], 'text-allow-overlap': true, 'text-ignore-placement': true,
+      }, paint: { 'text-color': picked, 'text-halo-color': '#000000', 'text-halo-width': 2 }});
 
       // GDELT
 
@@ -423,19 +666,19 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
         'circle-radius': ['interpolate',['linear'],['zoom'], 1,6, 5,12, 10,20],
         'circle-color': '#D32F2F', 'circle-opacity': 0.06, 'circle-blur': 0.5,
       }});
-      /* Sized by how many live malicious URLs the host serves. A box running
-         forty payloads and one running a single sample were the same dot
-         before, and they are not the same thing. */
+      /* Sized by how many listings (panels, ports) point at the host. A box
+         running nine panels and one running a single one are not the same
+         thing. */
       map.addLayer({ id: 'malware-dots', type: 'circle', source: 'malware-nodes', paint: {
         /* A zoom expression has to be the top-level input to the interpolate,
            so the activity scaling lives in the output stops rather than
-           multiplying two curves together. sqrt keeps a host serving 80 URLs
-           from dwarfing the map — it reads about three times the single-URL
+           multiplying two curves together. sqrt keeps a host with 80 listings
+           from dwarfing the map — it reads about three times the single-listing
            dot, not eighty. */
         'circle-radius': ['interpolate',['linear'],['zoom'],
-          1,  ['interpolate',['linear'],['sqrt',['max',['get','url_count'],1]], 1,1.6, 3,2.4, 9,4],
-          5,  ['interpolate',['linear'],['sqrt',['max',['get','url_count'],1]], 1,3.2, 3,4.8, 9,8],
-          10, ['interpolate',['linear'],['sqrt',['max',['get','url_count'],1]], 1,4.8, 3,7.2, 9,12],
+          1,  ['interpolate',['linear'],['sqrt',['max',['get','listings'],1]], 1,1.6, 3,2.4, 9,4],
+          5,  ['interpolate',['linear'],['sqrt',['max',['get','listings'],1]], 1,3.2, 3,4.8, 9,8],
+          10, ['interpolate',['linear'],['sqrt',['max',['get','listings'],1]], 1,4.8, 3,7.2, 9,12],
         ],
         'circle-color': '#D32F2F',
         'circle-opacity': 0.9,
@@ -451,60 +694,29 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
         'circle-stroke-opacity': ['interpolate',['linear'],['get','age'], 0,0.9, 1,0],
       }});
       map.addLayer({ id: 'malware-label', type: 'symbol', source: 'malware-nodes', minzoom: 5, layout: {
-        'text-field': ['get','malware'], 'text-size': 8, 'text-font': ['JetBrains Mono Bold', 'Open Sans Bold'],
+        'text-field': ['get','malware'], 'text-size': 8, 'text-font': ['Noto Sans Bold'],
         'text-offset': [0, 1.5], 'text-max-width': 10, 'text-allow-overlap': false,
       }, paint: { 'text-color': '#D32F2F', 'text-halo-color': '#111', 'text-halo-width': 1.5, 'text-opacity': 0.85 }});
 
-      // ── NETWORK INTEL MESH (SDK STYLE) ──
-      map.addLayer({ id: 'network-mesh-atmo', type: 'line', source: 'network-mesh', paint: {
+      // Network Intel's links between these hosts are OI arcs: see lib/net-intel-arcs.
 
-        'line-width': ['interpolate',['linear'],['zoom'], 1, 2, 5, 4, 10, 8],
-        'line-opacity': 0.08,
-        'line-blur': 4,
-      }});
-      map.addLayer({ id: 'network-mesh-glow', type: 'line', source: 'network-mesh', paint: {
-
-        'line-width': ['interpolate',['linear'],['zoom'], 1, 1, 5, 2, 10, 4],
-        'line-opacity': 0.2,
-        'line-blur': 1.5,
-      }});
-      map.addLayer({ id: 'network-mesh-core', type: 'line', source: 'network-mesh', paint: {
-
-        'line-width': ['interpolate',['linear'],['zoom'], 1, 0.2, 5, 0.5, 10, 1.5],
-        'line-opacity': 0.4,
-      }});
-
-      // ══ LIVE CYBER ATTACKS — dark wire network (source → target) ══
-      map.addLayer({ id: 'cyber-arcs-atmo', type: 'line', source: 'cyber-arcs', paint: {
-        'line-color': '#000000', 'line-width': ['interpolate',['linear'],['zoom'], 1,4, 5,7, 10,12],
-        'line-opacity': 0.12, 'line-blur': 6,
-      }});
-      map.addLayer({ id: 'cyber-arcs-glow', type: 'line', source: 'cyber-arcs', paint: {
-        'line-color': '#111111', 'line-width': ['interpolate',['linear'],['zoom'], 1,2, 5,3.5, 10,6],
-        'line-opacity': 0.3, 'line-blur': 2,
-      }});
-      map.addLayer({ id: 'cyber-arcs-core', type: 'line', source: 'cyber-arcs', paint: {
-        'line-color': '#000000', 'line-width': ['interpolate',['linear'],['zoom'], 1,0.8, 5,1.4, 10,2.2],
-        'line-opacity': 0.7,
-      }});
-      // Animated dashed flow line — fast marching ants in black
-      map.addLayer({ id: 'cyber-arcs-flow', type: 'line', source: 'cyber-arcs', paint: {
-        'line-color': '#1a1a1a', 'line-width': ['interpolate',['linear'],['zoom'], 1,1.0, 5,1.8, 10,3],
-        'line-opacity': 0.55, 'line-dasharray': [2, 3],
-      }});
-      map.addLayer({ id: 'cyber-impacts', type: 'circle', source: 'cyber-impacts', paint: {
-        'circle-radius': ['interpolate',['linear'],['zoom'], 1,6, 5,12, 10,18],
-        'circle-color': '#000000', 'circle-opacity': 0.08, 'circle-blur': 0.6,
-      }});
+      /* ══ BOTNET C2 INFRASTRUCTURE — one dot per listed server ══
+         Feodo Tracker lists where a C2 is hosted and whether it still
+         answers; researchers' posts say an address was serving as a C2 when
+         they posted. Neither records an attacker, a victim or an attack, so a
+         dot coloured by what the source says — online, offline or reported —
+         is the whole of what is observed. Hosts of one family are joined by
+         Network Intel's arcs, as on the malware layer. */
       map.addLayer({ id: 'cyber-heads', type: 'circle', source: 'cyber-heads', paint: {
         'circle-radius': ['interpolate',['linear'],['zoom'], 1,2.5, 5,4, 10,6],
-        'circle-color': '#111111', 'circle-opacity': 0.95,
+        'circle-color': ['match', ['get','status'], 'online', '#FF6D00', 'reported', '#FFAB40', '#555555'],
+        'circle-opacity': 0.95,
         'circle-stroke-width': 1.5, 'circle-stroke-color': '#333', 'circle-stroke-opacity': 0.9,
       }});
       map.addLayer({ id: 'cyber-labels', type: 'symbol', source: 'cyber-heads', minzoom: 3, layout: {
-        'text-field': ['get','malware'], 'text-size': 9, 'text-font': ['JetBrains Mono Bold', 'Open Sans Bold'],
+        'text-field': ['get','malware'], 'text-size': 9, 'text-font': ['Noto Sans Bold'],
         'text-offset': [0, 1.5], 'text-max-width': 10, 'text-allow-overlap': false,
-      }, paint: { 'text-color': '#333333', 'text-halo-color': '#000', 'text-halo-width': 1.5, 'text-opacity': 0.85 }});
+      }, paint: { 'text-color': ['match', ['get','status'], 'online', '#FF6D00', 'reported', '#FFAB40', '#8A8880'], 'text-halo-color': '#000', 'text-halo-width': 1.5, 'text-opacity': 0.85 }});
 
       map.addLayer({ id: 'gdelt-dots', type: 'circle', source: 'gdelt', paint: {
         'circle-radius': 4, 'circle-color': '#D32F2F', 'circle-opacity': 0.5, 'circle-stroke-width': 1, 'circle-stroke-color': '#D32F2F', 'circle-stroke-opacity': 0.25,
@@ -539,7 +751,7 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
         'circle-stroke-width': 1.5, 'circle-stroke-color': '#000000', 'circle-stroke-opacity': 0.7,
       }});
       map.addLayer({ id: 'cf-outage-label', type: 'symbol', source: 'cf-outages', minzoom: 3, layout: {
-        'text-field': ['get','country_name'], 'text-size': 9, 'text-font': ['JetBrains Mono Bold', 'Open Sans Bold'],
+        'text-field': ['get','country_name'], 'text-size': 9, 'text-font': ['Noto Sans Bold'],
         'text-offset': [0, 1.4], 'text-max-width': 12, 'text-allow-overlap': false,
       }, paint: { 'text-color': '#FFB300', 'text-halo-color': '#000', 'text-halo-width': 1.5, 'text-opacity': 0.85 }});
 
@@ -551,7 +763,7 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
       }});
       map.addLayer({ id: 'cf-attack-label', type: 'symbol', source: 'cf-attacks', minzoom: 2, layout: {
         'text-field': ['concat',['get','country'],' ',['to-string',['get','share']],'%'],
-        'text-size': 9, 'text-font': ['JetBrains Mono Bold', 'Open Sans Bold'],
+        'text-size': 9, 'text-font': ['Noto Sans Bold'],
         'text-offset': [0, 1.6], 'text-allow-overlap': false,
       }, paint: { 'text-color': '#FF6B6B', 'text-halo-color': '#000', 'text-halo-width': 1.5, 'text-opacity': 0.9 }});
 
@@ -567,7 +779,7 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
         'circle-stroke-width': 1.5, 'circle-stroke-color': '#7E57C2', 'circle-stroke-opacity': 0.35,
       }});
       map.addLayer({ id: 'weather-label', type: 'symbol', source: 'weather', layout: {
-        'text-field': ['get','title'], 'text-size': 9, 'text-font': ['Open Sans Regular'],
+        'text-field': ['get','title'], 'text-size': 9, 'text-font': ['Noto Sans Regular'],
         'text-offset': [0, 2], 'text-max-width': 14, 'text-allow-overlap': false,
       }, paint: { 'text-color': '#7E57C2', 'text-halo-color': '#000', 'text-halo-width': 1, 'text-opacity': 0.8 }});
 
@@ -590,7 +802,7 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
         'circle-stroke-width': 1.5, 'circle-stroke-color': ['case', ['in', 'SEISMIC RISK', ['get', 'status']], '#E65100', '#26A69A'], 'circle-stroke-opacity': 0.35,
       }});
       map.addLayer({ id: 'infra-label', type: 'symbol', source: 'infrastructure', minzoom: 5, layout: {
-        'text-field': ['get','name'], 'text-size': 9, 'text-font': ['Open Sans Regular'],
+        'text-field': ['get','name'], 'text-size': 9, 'text-font': ['Noto Sans Regular'],
         'text-offset': [0, 2], 'text-max-width': 14, 'text-allow-overlap': false,
       }, paint: { 'text-color': ['case', ['in', 'SEISMIC RISK', ['get', 'status']], '#E65100', '#26A69A'], 'text-halo-color': '#000', 'text-halo-width': 1, 'text-opacity': 0.7 }});
 
@@ -627,7 +839,7 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
         'circle-stroke-width': 1.5, 'circle-stroke-color': ['match', ['get','type'], 'naval','#D32F2F', 'energy','#E65100', '#26C6DA'], 'circle-stroke-opacity': 0.35,
       }});
       map.addLayer({ id: 'maritime-label', type: 'symbol', source: 'maritime', minzoom: 4, layout: {
-        'text-field': ['get','name'], 'text-size': 9, 'text-font': ['Open Sans Regular'],
+        'text-field': ['get','name'], 'text-size': 9, 'text-font': ['Noto Sans Regular'],
         'text-offset': [0, 1.8], 'text-max-width': 12, 'text-allow-overlap': false,
       }, paint: { 'text-color': '#26C6DA', 'text-halo-color': '#000', 'text-halo-width': 1, 'text-opacity': 0.7 }});
 
@@ -643,7 +855,7 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
         'circle-stroke-width': 1.5, 'circle-stroke-color': '#E65100', 'circle-stroke-opacity': 0.4,
       }});
       map.addLayer({ id: 'choke-label', type: 'symbol', source: 'maritime-choke', minzoom: 3, layout: {
-        'text-field': ['get','name'], 'text-size': 10, 'text-font': ['Open Sans Bold'],
+        'text-field': ['get','name'], 'text-size': 10, 'text-font': ['Noto Sans Bold'],
         'text-offset': [0, 2], 'text-max-width': 14, 'text-allow-overlap': false,
       }, paint: { 'text-color': '#E65100', 'text-halo-color': '#000', 'text-halo-width': 1, 'text-opacity': 0.9 }});
 
@@ -658,9 +870,41 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
         'circle-stroke-width': 1.5, 'circle-stroke-color': '#EC407A', 'circle-stroke-opacity': 0.4,
       }});
       map.addLayer({ id: 'news-label', type: 'symbol', source: 'live-news', minzoom: 4, layout: {
-        'text-field': ['get','name'], 'text-size': 9, 'text-font': ['Open Sans Regular'],
+        'text-field': ['get','name'], 'text-size': 9, 'text-font': ['Noto Sans Regular'],
         'text-offset': [0, 1.8], 'text-max-width': 12, 'text-allow-overlap': false,
       }, paint: { 'text-color': '#EC407A', 'text-halo-color': '#000', 'text-halo-width': 1, 'text-opacity': 0.8 }});
+
+      // Live Alert pins — a report at the place it names, coloured by what it describes
+      const alertColor: LayerColor = ['match', ['get','kind'], 'rocket', ALERT_KINDS.rocket.color, 'event', ALERT_KINDS.event.color, ALERT_KINDS.news.color];
+      map.addLayer({ id: 'alert-pin-glow', type: 'circle', source: 'alert-pins', paint: {
+        'circle-radius': ['interpolate',['linear'],['zoom'], 1,7, 6,14, 10,22],
+        'circle-color': alertColor, 'circle-opacity': 0.16, 'circle-blur': 0.8,
+      }});
+      map.addLayer({ id: 'alert-pin-dots', type: 'circle', source: 'alert-pins', paint: {
+        'circle-radius': ['interpolate',['linear'],['zoom'], 1,3.5, 6,6, 10,8],
+        'circle-color': alertColor,
+        // A region is placed less exactly than a town, so it is drawn as a ring.
+        'circle-opacity': ['case', ['==', ['get','precision'], 'region'], 0.15, 0.95],
+        'circle-stroke-width': 1.5,
+        'circle-stroke-color': ['match', ['get','precision'], 'region', alertColor, '#0A0A0A'] as LayerColor,
+      }});
+      // A report just in, and the pin a popup is open on, each get a ring.
+      map.addLayer({ id: 'alert-pin-pulse', type: 'circle', source: 'alert-pins', filter: ['==', ['get','fresh'], true], paint: {
+        'circle-radius': 9, 'circle-color': 'transparent',
+        'circle-stroke-color': alertColor as never, 'circle-stroke-width': 1.5, 'circle-stroke-opacity': 0.7,
+      }});
+      map.addLayer({ id: 'alert-pin-selected', type: 'circle', source: 'alert-pins', filter: ['==', ['get','id'], ''], paint: {
+        'circle-radius': 13, 'circle-color': 'transparent',
+        'circle-stroke-color': '#FFFFFF', 'circle-stroke-width': 1.5, 'circle-stroke-opacity': 0.85,
+      }});
+      map.addLayer({ id: 'alert-pin-label', type: 'symbol', source: 'alert-pins', minzoom: 5, layout: {
+        // "Riyadh ·3" when three reports name the same town.
+        'text-field': ['case', ['>', ['get','stack'], 1],
+          ['concat', ['get','place_name'], ' ·', ['to-string', ['get','stack']]],
+          ['get','place_name']],
+        'text-size': 10, 'text-font': ['Noto Sans Bold'],
+        'text-offset': [0, 1.2], 'text-anchor': 'top', 'text-max-width': 12, 'text-allow-overlap': false,
+      }, paint: { 'text-color': alertColor, 'text-halo-color': '#000', 'text-halo-width': 1.2, 'text-opacity': 0.9 }});
 
       // ══ IP SWEEP — Neighborhood device visualization ══
       map.addLayer({ id: 'sweep-connections', type: 'line', source: 'ip-sweep-connections', paint: {
@@ -682,7 +926,7 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
       }});
       map.addLayer({ id: 'sweep-device-labels', type: 'symbol', source: 'ip-sweep-devices', minzoom: 13, layout: {
         'text-field': ['concat', ['get', 'device_type'], '\n', ['get', 'ip']],
-        'text-size': 9, 'text-font': ['Open Sans Regular'],
+        'text-size': 9, 'text-font': ['Noto Sans Regular'],
         'text-offset': [0, 2.2], 'text-max-width': 12, 'text-allow-overlap': false,
       }, paint: {
         'text-color': ['get', 'color'], 'text-halo-color': '#000', 'text-halo-width': 1.5, 'text-opacity': 0.9,
@@ -699,7 +943,7 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
         'circle-stroke-width': 1.5, 'circle-stroke-color': '#ECEFF1', 'circle-stroke-opacity': 0.7,
       }});
       map.addLayer({ id: 'scan-targets-label', type: 'symbol', source: 'scan-targets', layout: {
-        'text-field': ['get', 'id'], 'text-size': 11, 'text-font': ['Open Sans Bold'],
+        'text-field': ['get', 'id'], 'text-size': 11, 'text-font': ['Noto Sans Bold'],
         'text-offset': [0, 2], 'text-max-width': 14, 'text-allow-overlap': false,
       }, paint: { 'text-color': '#D32F2F', 'text-halo-color': '#000', 'text-halo-width': 1.5, 'text-opacity': 0.9 }});
 
@@ -727,7 +971,7 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
         'circle-stroke-width': 1, 'circle-stroke-color': '#fff', 'circle-stroke-opacity': 0.5,
       }});
       map.addLayer({ id: 'balloon-label', type: 'symbol', source: 'balloons', minzoom: 4, layout: {
-        'text-field': ['get','callsign'], 'text-size': 9, 'text-font': ['Open Sans Regular'],
+        'text-field': ['get','callsign'], 'text-size': 9, 'text-font': ['Noto Sans Regular'],
         'text-offset': [0, 1.2], 'text-max-width': 12, 'text-allow-overlap': false,
       }, paint: { 'text-color': ['get', 'color'], 'text-halo-color': '#000', 'text-halo-width': 1 }});
 
@@ -744,7 +988,7 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
         'circle-stroke-width': 1.5, 'circle-stroke-color': ['match', ['get','status'], 'DANGER','#D32F2F', 'WARNING','#E65100', '#7E57C2'], 'circle-stroke-opacity': 0.35,
       }});
       map.addLayer({ id: 'rad-label', type: 'symbol', source: 'radiation', minzoom: 5, layout: {
-        'text-field': ['concat', ['to-string', ['get','reading']], ' nSv/h'], 'text-size': 9, 'text-font': ['Open Sans Bold'],
+        'text-field': ['concat', ['to-string', ['get','reading']], ' nSv/h'], 'text-size': 9, 'text-font': ['Noto Sans Bold'],
         'text-offset': [0, 1.5], 'text-allow-overlap': false,
       }, paint: { 'text-color': ['match', ['get','status'], 'DANGER','#D32F2F', 'WARNING','#E65100', '#7E57C2'], 'text-halo-color': '#000', 'text-halo-width': 1 }});
 
@@ -804,12 +1048,15 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
         'circle-opacity': 0.75,
       }});
       map.addLayer({ id: 'ship-label', type: 'symbol', source: 'maritime-ships', minzoom: 5, layout: {
-        'text-field': ['get','name'], 'text-size': 9, 'text-font': ['Open Sans Regular'],
+        'text-field': ['get','name'], 'text-size': 9, 'text-font': ['Noto Sans Regular'],
         'text-offset': [0, 1.2], 'text-allow-overlap': false,
       }, paint: { 'text-color': ['match', ['get','type'], 'military','#D32F2F', 'tanker','#E65100', 'cargo','#26C6DA', '#B0BEC5'], 'text-halo-color': '#000', 'text-halo-width': 1 }});
 
 
       setMapReady(true);
+      // 'load' means the style parsed; 'idle' means the tiles are drawn.
+      // The splash waits for the second, so it lifts onto a finished globe.
+      map.once('idle', () => onReadyRef.current?.());
       // Dev-only handle. The map is otherwise unreachable from the console,
       // which makes interaction bugs guesswork rather than diagnosis.
       if (process.env.NODE_ENV === 'development') (window as any).__osirisMap = map;
@@ -824,16 +1071,34 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
         onMouseCoords?.({ lat: e.lngLat.lat, lng: e.lngLat.lng });
       }
     });
-    map.on('contextmenu', e => { e.preventDefault(); onRightClick?.({ lat: e.lngLat.lat, lng: e.lngLat.lng }); });
+    /* The region dossier opens on a double right-click: two within
+       DOUBLE_RIGHT_MS and a few pixels of each other. A single right-click
+       was too easy to make by accident — it opened a panel and set off a
+       place lookup and a country's worth of Wikidata requests. A touch
+       long-press is already deliberate, so on a phone one still opens it;
+       asking for two there would make it all but unreachable. */
+    let lastRightClick: { at: number; x: number; y: number } | null = null;
+    map.on('contextmenu', e => {
+      e.preventDefault();
+      const open = () => onRightClick?.({ lat: e.lngLat.lat, lng: e.lngLat.lng });
+      if ((e.originalEvent as PointerEvent).pointerType === 'touch') { open(); return; }
+
+      const now = performance.now();
+      const { x, y } = e.point;
+      const isSecond = lastRightClick !== null
+        && now - lastRightClick.at < DOUBLE_RIGHT_MS
+        && Math.hypot(x - lastRightClick.x, y - lastRightClick.y) < DOUBLE_RIGHT_SLOP_PX;
+      if (isSecond) {
+        lastRightClick = null;
+        open();
+      } else {
+        lastRightClick = { at: now, x, y };
+      }
+    });
     const reportViewState = () => {
       const c = map.getCenter();
       const b = map.getBounds();
-      onViewStateChange?.({
-        zoom: map.getZoom(),
-        latitude: c.lat,
-        longitude: c.lng,
-        bounds: { west: b.getWest(), south: b.getSouth(), east: b.getEast(), north: b.getNorth() },
-      });
+      onViewStateChange?.({ zoom: map.getZoom(), latitude: c.lat, longitude: c.lng, bounds: { west: b.getWest(), south: b.getSouth(), east: b.getEast(), north: b.getNorth() } });
     };
     map.on('load', reportViewState);
     map.on('moveend', reportViewState);
@@ -856,119 +1121,38 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
     const linkStyle = `display:inline-block;margin-top:8px;padding:5px 12px;font-size:10px;letter-spacing:0.12em;text-decoration:none;border-radius:5px;font-family:'JetBrains Mono',monospace;`;
 
     // ── XSS PROTECTION HELPERS ──
-    const idSafe = (s: any): string => String(s ?? '').replace(/[^a-zA-Z0-9_\.\-]/g, '');
-    const urlSafe = (s: any): string => { const u = String(s ?? ''); return /^https?:\/\//i.test(u) ? u : '#'; };
+    const htmlEsc = (s: any): string => String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+    // An http(s) link, escaped and ready for an href or src attribute: a quote
+    // in a feed's URL would otherwise close the attribute and open a handler.
+    const urlSafe = (s: any): string => { const u = String(s ?? ''); return /^https?:\/\//i.test(u) ? htmlEsc(u) : '#'; };
 
-    const formatTime = (iso: string | null) => {
-      if (!iso) return '—';
-      try {
-        const d = new Date(iso);
-        return d.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false, timeZoneName: 'short' });
-      } catch { return '—'; }
-    };
-
-    // ── Flights (with FlightAware + ADS-B Exchange links + ROUTE VISUALIZATION) ──
-    ['fl-commercial','fl-private','fl-jets','fl-military'].forEach(layer => {
+    // ── Flights: a click opens the aircraft card and takes the camera to it ──
+    Object.entries(FLIGHT_LAYERS).forEach(([layer, [icon, colour]]) => {
       map.on('click', layer, e => {
-        if (!e.features?.length) return;
-        const p = e.features[0].properties as any;
-        const coords = (e.features[0].geometry as any).coordinates;
-        const cs = (p.callsign||'').trim();
-
-        // Show initial popup immediately (without route data)
-        const routeLoadingId = `route-info-${Date.now()}`;
-        popup(coords, `<div style="${pStyle}border:1px solid rgba(255,255,255,0.08);">
-          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">
-            <span style="color:#E8E6E0;font-size:15px;font-weight:700;letter-spacing:0.08em;">${htmlEsc(cs)}</span>
-            <span style="color:#5C5A54;font-size:10px;">${htmlEsc(p.icao24||'')}</span>
-          </div>
-          <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;font-size:11px;">
-            <div><span style="color:#5C5A54;font-size:9px;">MODEL</span><br/><span style="color:#B0BEC5;">${htmlEsc(p.model||'—')}</span></div>
-            <div><span style="color:#5C5A54;font-size:9px;">ALT</span><br/><span style="color:#B0BEC5;">${p.alt?Math.round(p.alt)+'m':'—'}</span></div>
-            <div><span style="color:#5C5A54;font-size:9px;">SPEED</span><br/><span style="color:#B0BEC5;">${p.speed_knots||'—'}kt</span></div>
-            <div><span style="color:#5C5A54;font-size:9px;">HDG</span><br/><span style="color:#B0BEC5;">${Math.round(p.heading||0)}°</span></div>
-            <div><span style="color:#5C5A54;font-size:9px;">REG</span><br/><span style="color:#B0BEC5;">${htmlEsc(p.registration||'—')}</span></div>
-            <div><span style="color:#5C5A54;font-size:9px;">POS</span><br/><span style="color:#B0BEC5;">${coords[1].toFixed(2)},${coords[0].toFixed(2)}</span></div>
-          </div>
-          <div id="ac-${idSafe(p.icao24||'')}" style="margin-top:8px;padding-top:8px;border-top:1px solid rgba(255,255,255,0.06);">
-            <span style="color:#5C5A54;font-size:9px;letter-spacing:0.1em;">IDENTIFYING AIRFRAME…</span>
-          </div>
-          <button onclick="window.osirisWatchFlight && window.osirisWatchFlight({ icao24: '${idSafe(p.icao24||'')}', callsign: '${idSafe(cs)}' })" style="width:100%;margin-top:8px;padding:6px 12px;background:rgba(0,229,255,0.10);border:1px solid rgba(0,229,255,0.35);color:#7FE9FF;font-family:'JetBrains Mono',monospace;font-size:9px;font-weight:bold;letter-spacing:0.1em;border-radius:4px;cursor:pointer;">+ WATCH THIS AIRCRAFT</button>
-          <div id="${routeLoadingId}" style="margin-top:8px;padding:6px;border-top:1px solid rgba(255,255,255,0.06);text-align:center;">
-            <span style="color:#5C5A54;font-size:9px;letter-spacing:0.1em;">RESOLVING ROUTE…</span>
-          </div>
-          <div style="margin-top:8px;display:flex;gap:4px;flex-wrap:wrap;">
-            <a href="https://www.flightaware.com/live/flight/${encodeURIComponent(cs)}" target="_blank" style="${linkStyle}color:#78909C;border:1px solid rgba(255,255,255,0.1);background:rgba(255,255,255,0.03);">FLIGHTAWARE</a>
-            <a href="https://globe.adsbexchange.com/?icao=${encodeURIComponent(p.icao24||'')}" target="_blank" style="${linkStyle}color:#78909C;border:1px solid rgba(255,255,255,0.1);background:rgba(255,255,255,0.03);">ADS-B</a>
-            <a href="https://www.radarbox.com/data/flights/${encodeURIComponent(cs)}" target="_blank" style="${linkStyle}color:#78909C;border:1px solid rgba(255,255,255,0.1);background:rgba(255,255,255,0.03);">RADARBOX</a>
-          </div>
-        </div>`);
-
-        // The transponder only reports a type code (often nothing at all), so
-        // resolve the real manufacturer/model and registration out of band.
-        if (p.icao24) {
-          fetch(`/api/aircraft?icao24=${encodeURIComponent(p.icao24)}`)
-            .then(r => (r.ok ? r.json() : null))
-            .then((d) => {
-              const el = document.getElementById(`ac-${p.icao24}`);
-              if (!el || !d || d.error) {
-                if (el) el.innerHTML = '<span style="color:#5C5A54;font-size:9px;">AIRFRAME NOT IN REGISTRY</span>';
-                return;
-              }
-              const bits = [d.registration, d.typeCode, d.operator].filter(Boolean)
-                .map((x: string) => htmlEsc(String(x))).join(' · ');
-              el.innerHTML =
-                `<div style="color:#E8E6E0;font-size:11px;line-height:1.35;">${htmlEsc(d.model || 'Unidentified type')}</div>` +
-                (bits ? `<div style="color:#78909C;font-size:9px;margin-top:2px;">${bits}</div>` : '');
-            })
-            .catch(() => {});
-        }
-
-        // Resolve origin/destination for the readout only. The line this used
-        // to draw was a straight hop between two airports, which is not the
-        // path flown — watched aircraft draw their real reported track instead.
-        const cleanCallsign = cs.replace(/\s+/g, '');
-        const routeParams = new URLSearchParams({
-          callsign: cleanCallsign,
-          icao24: p.icao24 || '',
-          lat: String(coords[1]),
-          lng: String(coords[0]),
-          speed: String(p.speed_knots || 0),
-        });
-        fetch(`/api/flight-route?${routeParams}`)
-          .then(r => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
-          .then(routeData => {
-            const el = document.getElementById(routeLoadingId);
-            if (!el) return;
-            if (routeData.found && routeData.origin && routeData.destination) {
-              const depTime = formatTime(routeData.departureTime);
-              const arrTime = formatTime(routeData.arrivalTime);
-              const pct = Math.round((routeData.progress || 0) * 100);
-              const distKm = routeData.totalDistanceKm || 0;
-              el.innerHTML = `
-                <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px;">
-                  <div><span style="color:#5C5A54;font-size:8px;">FROM</span><br/><span style="color:#E8E6E0;font-size:13px;font-weight:700;">${htmlEsc(routeData.origin.iata || routeData.origin.icao)}</span> <span style="color:#5C5A54;font-size:9px;">${htmlEsc(routeData.origin.city)}</span></div>
-                  <span style="color:#5C5A54;font-size:11px;">&rarr;</span>
-                  <div style="text-align:right;"><span style="color:#5C5A54;font-size:8px;">TO</span><br/><span style="color:#E8E6E0;font-size:13px;font-weight:700;">${htmlEsc(routeData.destination.iata || routeData.destination.icao)}</span> <span style="color:#5C5A54;font-size:9px;">${htmlEsc(routeData.destination.city)}</span></div>
-                </div>
-                <div style="height:2px;background:rgba(255,255,255,0.06);border-radius:1px;margin:6px 0;"><div style="width:${pct}%;height:100%;background:rgba(255,255,255,0.35);border-radius:1px;"></div></div>
-                <div style="display:flex;justify-content:space-between;font-size:10px;color:#78909C;">
-                  <span>DEP ${depTime}</span>
-                  <span>${pct}% &middot; ${distKm.toLocaleString()}km</span>
-                  <span>ARR ${arrTime}</span>
-                </div>
-              `;
-            } else {
-              el.innerHTML = `<span style="color:#5C5A54;font-size:9px;">NO SCHEDULED ROUTE</span>`;
-            }
-          })
-          .catch(() => {
-            const el = document.getElementById(routeLoadingId);
-            if (el) el.innerHTML = `<span style="color:#5C5A54;font-size:9px;">ROUTE UNAVAILABLE</span>`;
-          });
+        const f = e.features?.[0];
+        const p = f?.properties as any;
+        if (!f || !p?.icao24) return;
+        const coords = (f.geometry as any).coordinates as [number, number];
+        popupRef.current?.remove();
+        clearSat();
+        selectAircraft({
+          icao24: String(p.icao24).toLowerCase(),
+          callsign: String(p.callsign || '').trim(),
+          color: paletteRef.current[colour],
+          feed: { ...p, lat: coords[1], lng: coords[0] },
+          feedAt: null,
+        }, icon, p.icao24);
+        const zoom = Math.min(Math.max(map.getZoom(), AIRCRAFT_FLIGHT_MIN_ZOOM), AIRCRAFT_FLIGHT_MAX_ZOOM);
+        acFlightRef.current = { at: performance.now(), zoom };
+        map.easeTo({ center: coords, zoom, duration: 1200 });
       });
       map.on('mouseenter', layer, () => { map.getCanvas().style.cursor = 'pointer'; });
       map.on('mouseleave', layer, () => { map.getCanvas().style.cursor = ''; });
+    });
+    // A click anywhere that is not an aircraft lets the selected one go.
+    map.on('click', e => {
+      const layers = [...Object.keys(FLIGHT_LAYERS), 'sel-ac-icon'].filter(id => map.getLayer(id));
+      if (!map.queryRenderedFeatures(e.point, { layers }).length) clearAircraft();
     });
 
     // ── CCTV (opens CameraViewer panel) ──
@@ -1012,13 +1196,6 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
     });
 
     // ── Satellites (SatNOGS powered) ──
-    // Layers with their own click handlers. The satellite pick defers to
-    // these, and to nothing else — the basemap is not a click target.
-    const CLICKABLE_LAYERS = new Set(['conflict-icons','cctv-dots','eq-circles','fires-heat',
-      'gdelt-dots','weather-dots','infra-dots','maritime-dots','choke-dots','news-dots',
-      'balloon-dots','rad-dots','ship-dots','sweep-device-dots','scan-targets-dots',
-      'sdk-sea','sdk-air','sdk-intel','malware-dots','cyber-heads','gdelt-events-dots',
-      'cf-outage-dots','cf-attack-dots','flight-dots','military-dots','jet-dots','private-dots']);
 
     // Satellites are picked on the GPU: the pick pass runs the same vertex
     // shader as the visible one, so the target is always exactly where the
@@ -1034,49 +1211,48 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
       // made this bail out every single time.
       const hits = map.queryRenderedFeatures(e.point);
       if (hits.some(f => f.layer?.id && CLICKABLE_LAYERS.has(f.layer.id))) return;
+      // An OI arc or point is picked on the GPU too, and it is in front: the click is OI's.
+      if (oiGlobeRef.current?.hit(e.point)) return;
       const idx = layer.pick(e.point.x, e.point.y);
       const p = idx == null ? null : satRowsRef.current[idx];
       // Clicking past every satellite is how a selection is dismissed, so an
       // empty click has to clear the ring and the track rather than leave them
       // lit over nothing.
       if (idx == null || !p) { clearSat(); return; }
+      clearAircraft();
 
       // The readout is a panel, not a MapLibre popup: a popup can only anchor
       // to a ground coordinate, and these markers are drawn at altitude. Any
       // other layer's popup is still welcome to the screen, but not on top of
       // this selection.
       popupRef.current?.remove();
-      layer.setOrbit(null);
       satPickedRef.current = idx;
       satSelectedIdRef.current = p.noradId ?? null;
       layer.setSelected(idx);
-      setSelectedSat({ ...p, periodMinutes: null, track: p.noradId ? 'loading' : 'unavailable' });
+      setSelectedSat({ ...p, periodMinutes: null });
 
-      // Draw the selected satellite's orbit. Fetched per click rather than
-      // bundled with the catalogue: that payload is already megabytes, and an
-      // operator looks at one orbit at a time.
+      // Take the operator to it at once: centred under the satellite, close
+      // enough to see the region it is crossing. The first live fix redirects
+      // this flight to where it is right now.
+      const zoom = Math.min(Math.max(map.getZoom(), SAT_FLIGHT_MIN_ZOOM), SAT_FLIGHT_MAX_ZOOM);
+      satFlightRef.current = { at: performance.now(), zoom };
+      map.easeTo({ center: [p.lng, p.lat], zoom, duration: 1200 });
+
+      // Its period and where it will be over the next minutes, for the live
+      // readout. Fetched per click rather than bundled with the catalogue:
+      // that payload is already megabytes.
       if (p.noradId) {
         const wanted = p.noradId;
         // A slower reply for a satellite the operator has already moved on
-        // from must not draw over the one they are looking at now.
-        const stale = () => satSelectedIdRef.current !== wanted;
-        const mark = (track: SatelliteDetail['track'], periodMinutes: number | null = null) =>
-          setSelectedSat(prev => (prev && prev.noradId === wanted ? { ...prev, track, periodMinutes } : prev));
-        const at = satEpochRef.current;
-        fetch(`/api/satellites/orbit?id=${encodeURIComponent(wanted)}${at ? `&t=${at}` : ''}`)
+        // from must not land on the one they are looking at now.
+        fetch(orbitUrl(wanted))
           .then(r => (r.ok ? r.json() : null))
           .then(d => {
-            if (stale()) return;
-            if (!d?.segments?.length) { mark('unavailable'); return; }
-            layer.setOrbit(
-              d.segments.map((seg: number[][]) => seg.map(([lng, lat, altKm]) => ({ lng, lat, altKm }))),
-              parseColor(satColorFor(p.category, p.color, paletteRef.current)),
-            );
-            mark('ready', typeof d.periodMinutes === 'number' ? d.periodMinutes : null);
+            if (!d || satSelectedIdRef.current !== wanted) return;
+            const periodMinutes = typeof d.periodMinutes === 'number' ? d.periodMinutes : null;
+            setSelectedSat(prev => (prev && prev.noradId === wanted ? { ...prev, periodMinutes, live: readEphemeris(d.live) } : prev));
           })
-          // No track is fine; the satellite still shows — but the readout says so
-          // rather than sitting on 'plotting' forever.
-          .catch(() => { if (!stale()) mark('unavailable'); });
+          .catch(() => {});
       }
     });
 
@@ -1117,18 +1293,18 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
       </div>`);
     });
 
-    // ── Malware Threats (Abuse.ch) ──
+    // ── Malware C2 (ViriBack C2 Tracker, C2IntelFeeds) ──
     map.on('click', 'malware-dots', e => {
       if (!e.features?.length) return;
       const p = e.features[0].properties as any;
       const coords = (e.features[0].geometry as any).coordinates;
       const tType = (p.threat_type || 'malware').replace(/_/g, ' ').toUpperCase();
-      const statusColor = p.status === 'online' ? '#39FF14' : '#FF1744';
       const place = [p.city, p.country].filter(Boolean).join(', ') || 'UNKNOWN';
       const host = p.as_name ? `AS${p.asn} ${p.as_name}` : '';
-      const urls = Number(p.url_count) || 1;
-      // Every field below is observed. Where the old popup linked to a generic
-      // browse page, this links to the specific URLhaus report behind the node.
+      const listings = Number(p.listings) || 1;
+      const kin = Number(p.family_hosts) || 1;
+      // Every field below is read off the feed's listing; the link goes to the
+      // record behind the node.
       const ref = urlSafe(p.reference);
 
       popup(coords, `<div style="${pStyle}border:1px solid rgba(255,23,68,0.4);box-shadow:inset 0 0 12px rgba(255,23,68,0.1);min-width:250px;">
@@ -1139,14 +1315,14 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
         <div style="color:#E8E6E0;font-size:11px;font-weight:bold;margin-bottom:2px;">${htmlEsc(p.malware || 'Unclassified payload')}</div>
         ${host ? `<div style="color:#5C5A54;font-size:9px;margin-bottom:10px;">${htmlEsc(host)}</div>` : '<div style="margin-bottom:10px;"></div>'}
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;font-size:9px;margin-bottom:8px;background:rgba(0,0,0,0.3);padding:6px;border-radius:4px;">
-          <div><span style="color:#5C5A54;">HOST</span><br/><span style="color:#00E5FF;font-family:monospace;">${htmlEsc(p.ip)}:${htmlEsc(String(p.port ?? 0))}</span></div>
-          <div><span style="color:#5C5A54;">STATUS</span><br/><span style="color:${statusColor};">${htmlEsc((p.status||'unknown').toUpperCase())}</span></div>
-          <div><span style="color:#5C5A54;">LIVE URLS</span><br/><span style="color:#E8E6E0;">${urls}</span></div>
-          <div><span style="color:#5C5A54;">LAST REPORT</span><br/><span style="color:#E8E6E0;">${htmlEsc((p.last_seen || '').split(' ')[0] || '—')}</span></div>
+          <div><span style="color:#5C5A54;">HOST</span><br/><span style="color:#00E5FF;font-family:monospace;">${htmlEsc(p.ip)}${p.port ? `:${htmlEsc(String(p.port))}` : ''}</span></div>
+          <div><span style="color:#5C5A54;">LISTINGS</span><br/><span style="color:#E8E6E0;">${listings}</span></div>
+          <div><span style="color:#5C5A54;">FIRST LISTED</span><br/><span style="color:#E8E6E0;">${htmlEsc(p.first_seen || '—')}</span></div>
+          <div><span style="color:#5C5A54;">LAST LISTED</span><br/><span style="color:#E8E6E0;">${htmlEsc(p.last_seen || '—')}</span></div>
         </div>
-        <div style="color:#5C5A54;font-size:9px;margin-bottom:10px;">First seen ${htmlEsc((p.first_seen || '').split(' ')[0] || '—')}${p.reporter ? ` · reported by ${htmlEsc(p.reporter)}` : ''}</div>
+        <div style="color:#5C5A54;font-size:9px;margin-bottom:10px;line-height:1.5;">${kin > 1 ? `${kin} hosts on the map run ${htmlEsc(p.malware)}; the arcs join them. ` : ''}A listing, not an observed attack.</div>
         <div style="display:flex;gap:6px;">
-          ${ref ? `<a href="${ref}" target="_blank" style="${linkStyle}flex:1;text-align:center;color:#E8E6E0;border:1px solid rgba(255,255,255,0.2);background:rgba(255,255,255,0.05);">URLHAUS REPORT ↗</a>` : ''}
+          ${ref ? `<a href="${ref}" target="_blank" style="${linkStyle}flex:1;text-align:center;color:#E8E6E0;border:1px solid rgba(255,255,255,0.2);background:rgba(255,255,255,0.05);">${htmlEsc((p.source || 'Source').toUpperCase())} ↗</a>` : ''}
         </div>
       </div>`);
     });
@@ -1268,14 +1444,20 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
       const p = e.features[0].properties as any;
       const coords = (e.features[0].geometry as any).coordinates;
       const color = p.severity === 'war' ? '#FF1744' : p.severity === 'high' ? '#FF9500' : '#FFD500';
+      let headlines: { title?: string; url?: string; source?: string }[] = [];
+      try { headlines = JSON.parse(p.headlines || '[]'); } catch { /* none */ }
+      const count = Number(p.headlineCount) || 0;
+      const headlineList = headlines.map(h => `<a href="${urlSafe(h.url)}" target="_blank" rel="noopener noreferrer" style="display:block;color:#C9C5BC;text-decoration:none;font-size:10px;line-height:1.35;margin-top:5px;">${htmlEsc(h.title)} <span style="color:#5C5A54;">· ${htmlEsc(h.source)}</span></a>`).join('');
       popup(coords, `<div style="${pStyle}border:1px solid ${color}40;">
-        <div style="color:${color};font-size:12px;font-weight:700;margin-bottom:6px;">⚠️ ${htmlEsc(p.label || 'WARNING EVENT')}</div>
-        <div style="font-size:10px;color:#E8E6E0;margin-bottom:8px;line-height:1.4;">${htmlEsc(p.description || 'Global event detected at this location.')}</div>
+        <div style="color:${color};font-size:12px;font-weight:700;margin-bottom:6px;">⚠️ ${htmlEsc(p.label || 'CONFLICT ZONE')}</div>
+        <div style="font-size:10px;color:#E8E6E0;margin-bottom:8px;line-height:1.4;">${htmlEsc(p.description || '')}</div>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px;font-size:9px;margin-bottom:8px;">
           <div><span style="color:#5C5A54;">SEVERITY</span><br/><span style="color:${color};">${(p.severity||'unknown').toUpperCase()}</span></div>
-          <div><span style="color:#5C5A54;">COORDS</span><br/><span style="color:#E8E6E0;">${coords[1].toFixed(3)}°, ${coords[0].toFixed(3)}°</span></div>
+          <div><span style="color:#5C5A54;">IN THE NEWS</span><br/><span style="color:#E8E6E0;">${count} headline${count === 1 ? '' : 's'}</span></div>
         </div>
-        ${p.sourceUrl ? `<a href="${urlSafe(p.sourceUrl)}" target="_blank" style="${linkStyle}flex:1;text-align:center;color:${color};border:1px solid ${color}40;background:${color}15;display:inline-block;width:100%;box-sizing:border-box;margin-top:4px;">[ OPEN SOURCE ↗ ]</a>` : ''}
+        ${headlineList ? `<div style="padding-top:6px;border-top:1px solid rgba(255,255,255,0.06);margin-bottom:8px;"><div style="font-size:8.5px;letter-spacing:0.14em;color:#5C5A54;">HEADLINES THAT MENTION IT</div>${headlineList}</div>` : ''}
+        <div style="font-size:8.5px;color:#5C5A54;line-height:1.4;margin-bottom:6px;">The zone and its severity come from a list OSIRIS keeps by hand, not from a live measurement.</div>
+        ${p.sourceUrl ? `<a href="${urlSafe(p.sourceUrl)}" target="_blank" rel="noopener noreferrer" style="${linkStyle}flex:1;text-align:center;color:${color};border:1px solid ${color}40;background:${color}15;display:inline-block;width:100%;box-sizing:border-box;margin-top:4px;">[ OPEN SOURCE ↗ ]</a>` : ''}
       </div>`);
     });
 
@@ -1314,36 +1496,44 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
       });
     });
 
-    // ⚡ Live Cyber Attack Arcs (click on flying heads) ⚡
+    /* ── Botnet C2 infrastructure (Feodo Tracker, researchers' posts) ──
+       Every field below is read off the blocklist row or the post. The popup
+       used to lead with a randomly chosen attack verb and a fabricated
+       attacker origin; what a row actually supports is an address, a family,
+       a hosting country and its observation times. */
     map.on('click', 'cyber-heads', e => {
       if (!e.features?.length) return;
       const p = e.features[0].properties as any;
       const coords = (e.features[0].geometry as any).coordinates;
-      const sevColor = (p.severity || 5) >= 8 ? '#FF1744' : (p.severity || 5) >= 6 ? '#FF6D00' : '#FFD600';
-      const sevLabel = (p.severity || 5) >= 8 ? 'CRITICAL' : (p.severity || 5) >= 6 ? 'HIGH' : 'MEDIUM';
-      popup(coords, `<div style="${pStyle}border:1px solid ${sevColor}40;box-shadow:inset 0 0 20px ${sevColor}10, 0 0 15px ${sevColor}15;">
-        <div style="display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid ${sevColor}30;padding-bottom:6px;margin-bottom:8px;">
-          <div style="color:${sevColor};font-size:12px;font-weight:700;letter-spacing:0.12em;text-shadow:0 0 6px ${sevColor}60;">⚡ ${htmlEsc((p.action || 'ATTACK').toUpperCase())}</div>
-          <div style="font-size:8px;padding:2px 6px;border-radius:3px;font-weight:700;letter-spacing:0.1em;background:${sevColor}20;color:${sevColor};border:1px solid ${sevColor}50;">${sevLabel}</div>
+      const posted = p.status === 'reported';
+      const c = p.status === 'online' ? '#FF6D00' : posted ? '#FFAB40' : '#8A8880';
+      const place = p.location_precision === 'city'
+        ? 'Marker sits at the address\'s own geolocation (city level).'
+        : 'Marker sits at the hosting country\'s centroid, not the host\'s location.';
+      const row = (label: string, value: string, color = '#E8E6E0', mono = false) =>
+        `<div><span style="color:#5C5A54;font-size:7px;letter-spacing:0.1em;">${label}</span><br/><span style="color:${color};${mono ? 'font-family:monospace;' : ''}">${value}</span></div>`;
+      popup(coords, `<div style="${pStyle}border:1px solid ${c}40;">
+        <div style="display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid ${c}30;padding-bottom:6px;margin-bottom:8px;">
+          <div style="color:${c};font-size:12px;font-weight:700;letter-spacing:0.12em;">${posted ? 'REPORTED C2 SERVER' : 'BOTNET C2 SERVER'}</div>
+          <div style="font-size:8px;padding:2px 6px;border-radius:3px;font-weight:700;letter-spacing:0.1em;background:${c}20;color:${c};border:1px solid ${c}50;">${htmlEsc((p.status || 'unknown').toUpperCase())}</div>
         </div>
-        <div style="color:#E8E6E0;font-size:11px;font-weight:bold;margin-bottom:10px;">${htmlEsc(p.malware || 'Unknown Payload')}</div>
+        <div style="color:#E8E6E0;font-size:11px;font-weight:bold;margin-bottom:10px;">${htmlEsc(p.malware || 'Family not reported')}</div>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;font-size:9px;margin-bottom:8px;background:rgba(0,0,0,0.35);padding:8px;border-radius:4px;border:1px solid rgba(255,255,255,0.04);">
-          <div><span style="color:#5C5A54;font-size:7px;letter-spacing:0.1em;">SOURCE ORIGIN</span><br/><span style="color:#FF5252;font-family:monospace;">${p.src_lat || '?'}°, ${p.src_lng || '?'}°</span></div>
-          <div><span style="color:#5C5A54;font-size:7px;letter-spacing:0.1em;">TARGET</span><br/><span style="color:#00E5FF;font-family:monospace;">${htmlEsc(p.target_ip || '—')}</span></div>
-          <div><span style="color:#5C5A54;font-size:7px;letter-spacing:0.1em;">TARGET COUNTRY</span><br/><span style="color:#E8E6E0;">${htmlEsc(p.target_country || '—')}</span></div>
-          <div><span style="color:#5C5A54;font-size:7px;letter-spacing:0.1em;">PORT</span><br/><span style="color:#FFD600;font-family:monospace;">${p.port || '—'}</span></div>
+          ${row('C2 ADDRESS', htmlEsc(p.ip || '—'), '#00E5FF', true)}
+          ${row('PORT', htmlEsc(String(p.port ?? '—')), '#FFD600', true)}
+          ${row('HOSTED IN', htmlEsc([p.city, p.country].filter(Boolean).join(', ') || 'Not reported'))}
+          ${row('AS', htmlEsc(p.as_number ? `AS${p.as_number}` : '—'), '#E8E6E0', true)}
+          ${row(posted ? 'REPORTED' : 'FIRST SEEN', htmlEsc(p.first_seen || 'Not reported'))}
+          ${row(posted ? 'REPORTED BY' : 'LAST ONLINE', htmlEsc(posted ? (p.reporter ? `@${p.reporter}` : 'Not named') : (p.last_online || 'Not reported')))}
         </div>
-        <div style="display:flex;gap:6px;align-items:center;">
-          <div style="flex:1;height:3px;border-radius:2px;background:linear-gradient(90deg, ${sevColor}00, ${sevColor});opacity:0.5;"></div>
-          <span style="font-size:7px;color:#5C5A54;letter-spacing:0.15em;">SEVERITY ${p.severity || '?'}/10</span>
-          <div style="flex:1;height:3px;border-radius:2px;background:linear-gradient(90deg, ${sevColor}, ${sevColor}00);opacity:0.5;"></div>
-        </div>
-        <div style="margin-top:8px;font-size:7px;color:#5C5A54;text-align:center;letter-spacing:0.1em;">SOURCE: ABUSE.CH FEODO TRACKER</div>
+        ${p.hostname ? `<div style="font-size:9px;color:#8A8880;margin-bottom:8px;font-family:monospace;word-break:break-all;">${htmlEsc(p.hostname)}</div>` : ''}
+        <div style="font-size:8px;color:#5C5A54;line-height:1.5;margin-bottom:8px;">${posted ? 'A researcher\'s report, not an observed attack.' : 'Blocklist entry, not an observed attack.'} ${place}</div>
+        <div style="font-size:7px;color:#5C5A54;text-align:center;letter-spacing:0.1em;">SOURCE: <a href="${urlSafe(p.reference || p.source_url || 'https://feodotracker.abuse.ch/browse/')}" target="_blank" style="color:${c};text-decoration:underline;">${posted ? 'THE POST ON X' : 'ABUSE.CH FEODO TRACKER'} ↗</a></div>
       </div>`);
     });
 
     // ── Generic hover for clickables ──
-    ['conflict-icons','cctv-dots','eq-circles','fires-heat','gdelt-dots','weather-dots','infra-dots','maritime-dots','choke-dots','news-dots','balloon-dots','rad-dots','ship-dots','sweep-device-dots','scan-targets-dots','sdk-sea','sdk-sea-glow','sdk-sea-atmo','sdk-air','sdk-air-glow','sdk-air-atmo','sdk-intel','sdk-intel-glow','sdk-intel-atmo','malware-dots','cyber-heads','gdelt-events-dots','cf-outage-dots','cf-attack-dots'].forEach(layer => {
+    ['conflict-icons','cctv-dots','eq-circles','fires-heat','gdelt-dots','weather-dots','infra-dots','maritime-dots','choke-dots','news-dots','balloon-dots','rad-dots','ship-dots','sweep-device-dots','scan-targets-dots','sdk-sea','sdk-sea-glow','sdk-sea-atmo','sdk-air','sdk-air-glow','sdk-air-atmo','sdk-intel','sdk-intel-glow','sdk-intel-atmo','malware-dots','cyber-heads','gdelt-events-dots','cf-outage-dots','cf-attack-dots','alert-pin-dots'].forEach(layer => {
       map.on('mouseenter', layer, () => { map.getCanvas().style.cursor = 'pointer'; });
       map.on('mouseleave', layer, () => { map.getCanvas().style.cursor = ''; });
     });
@@ -1587,7 +1777,100 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
       });
     });
 
-    return () => { cancelAnimationFrame(hoverFrame); map.remove(); mapRef.current = null; };
+    // ── Live Alert pins: the report, the place it names, and its footage ──
+    const alertPopupHtml = (reports: AlertPinProps[]) => {
+      const [p, ...rest] = reports;
+      const c = (ALERT_KINDS[p.kind as AlertKind] ?? ALERT_KINDS.news).color;
+      const label = (ALERT_KINDS[p.kind as AlertKind] ?? ALERT_KINDS.news).label;
+      const link = urlSafe(p.link);
+      const video = urlSafe(p.video);
+      const thumb = urlSafe(p.thumb);
+      /* Footage plays in place where Telegram serves the file; a video it
+         only shows in the app gets its preview and a way through to it. */
+      const media = video !== '#'
+        ? `<video src="${video}"${thumb !== '#' ? ` poster="${thumb}"` : ''} controls playsinline preload="none" style="display:block;width:100%;max-height:180px;margin-top:10px;border-radius:6px;background:#000;"></video>`
+        : thumb !== '#'
+          ? `<a href="${link}" target="_blank" rel="noopener noreferrer" style="display:block;position:relative;margin-top:10px;">
+              <img src="${thumb}" referrerpolicy="no-referrer" alt="" style="display:block;width:100%;max-height:180px;object-fit:cover;border-radius:6px;">
+              ${p.media_kind === 'video' ? `<span style="position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);background:rgba(0,0,0,0.75);color:#fff;font-size:9px;letter-spacing:0.1em;padding:4px 10px;border-radius:12px;">▶ WATCH ON TELEGRAM${p.duration ? ` · ${htmlEsc(p.duration)}` : ''}</span>` : ''}
+            </a>`
+          : '';
+      const more = rest.slice(0, 4).map(r => {
+        const rc = (ALERT_KINDS[r.kind as AlertKind] ?? ALERT_KINDS.news).color;
+        return `<a href="${urlSafe(r.link)}" target="_blank" rel="noopener noreferrer" style="display:flex;gap:6px;align-items:baseline;color:#C9C5BC;text-decoration:none;font-size:10px;line-height:1.35;margin-top:5px;">
+          <span style="flex:none;width:6px;height:6px;border-radius:50%;background:${rc};transform:translateY(-1px);"></span>
+          <span>${htmlEsc(r.title)} <span style="color:#5C5A54;">· ${htmlEsc(r.source_name)} · ${htmlEsc(timeAgo(r.published))}</span></span>
+        </a>`;
+      }).join('');
+      return `
+      <div style="${pStyle}border:1px solid ${c}66;width:300px;max-width:100%;padding:14px;max-height:min(44vh,440px);overflow-y:auto;">
+        <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;font-size:9.5px;letter-spacing:0.12em;">
+          <span style="width:7px;height:7px;border-radius:50%;background:${c};box-shadow:0 0 8px ${c};"></span>
+          <span style="color:${c};font-weight:700;">${label}</span>
+          <span style="color:#8A8880;margin-left:auto;">${htmlEsc(timeAgo(p.published))}</span>
+        </div>
+        <div style="color:#F2EFE8;font-family:Inter,system-ui,sans-serif;font-size:12.5px;font-weight:600;line-height:1.35;">${htmlEsc(p.title)}</div>
+        <div style="margin-top:6px;font-size:9.5px;color:#8A8880;">${htmlEsc(p.source_name)}${p.lean ? ` · <span style="color:#9B978E;">${htmlEsc(p.lean)}</span>` : ''}</div>
+        <div style="margin-top:6px;font-size:9.5px;color:${c};" title="The place the post names, found in the place list built into OSIRIS. Town-level: a post names a place, not an exact spot.">📍 ${htmlEsc(p.place_label)}<span style="color:#5C5A54;"> · ${p.precision === 'region' ? 'region' : 'place'} named in the post · GeoNames</span></div>
+        ${media}
+        ${link !== '#' ? `<a href="${link}" target="_blank" rel="noopener noreferrer" style="${linkStyle}color:${c};border:1px solid ${c}66;background:${c}1a;">OPEN POST ↗</a>` : ''}
+        ${more ? `<div style="margin-top:10px;padding-top:8px;border-top:1px solid rgba(255,255,255,0.06);"><div style="font-size:8.5px;letter-spacing:0.14em;color:#5C5A54;">ALSO HERE</div>${more}</div>` : ''}
+      </div>`;
+    };
+
+    /* Several reports can name the same town; they stack, newest first. */
+    const reportsAt = (coords: [number, number], leadId?: string) => {
+      const seen = new Set<string>();
+      return alertPinsRef.current
+        .filter(f => f.geometry.coordinates[0] === coords[0] && f.geometry.coordinates[1] === coords[1])
+        .map(f => f.properties)
+        .filter(p => !seen.has(p.id) && seen.add(p.id))
+        .sort((a, b) => (a.id === leadId ? -1 : b.id === leadId ? 1 : Date.parse(b.published) - Date.parse(a.published)));
+    };
+
+    /** Rings the pin a popup is open on, and clears the ring when it closes. */
+    const markSelected = (id: string) => {
+      try { map.setFilter('alert-pin-selected', ['==', ['get','id'], id]); } catch { /* style not settled */ }
+    };
+    const openAlertPopup = (feature: AlertPinFeature, leadId?: string) => {
+      popup(feature.geometry.coordinates, alertPopupHtml(reportsAt(feature.geometry.coordinates, leadId)));
+      markSelected(feature.properties.id);
+      popupRef.current?.once('close', () => markSelected(''));
+    };
+
+    map.on('click', 'alert-pin-dots', e => {
+      // Matched by id: a rendered feature's geometry is tile-quantised, so it
+      // does not equal the coordinates the pin was placed at.
+      const ids = new Set((e.features ?? []).map(f => f.properties?.id));
+      const lead = alertPinsRef.current.find(f => ids.has(f.properties.id));
+      if (lead) openAlertPopup(lead);
+    });
+
+    openAlertPinRef.current = (id: string) => {
+      const f = alertPinsRef.current.find(x => x.properties.id === id);
+      if (f) openAlertPopup(f, id);
+    };
+
+    /*
+     * Keep the canvas the size of its container.
+     *
+     * MapLibre reads the container once, when it is constructed, and falls
+     * back to 400x300 if the container has no size yet. Its own trackResize
+     * watches the window, which never fires when the container is what
+     * changed — so a map built a frame too early stayed 400x300 inside a full
+     * screen container for the rest of the session, which is what the live
+     * site was serving: a small square of map in the corner of a black page.
+     * A window resize did not recover it; one resize() call did.
+     */
+    const sizeToContainer = new ResizeObserver(() => map.resize());
+    sizeToContainer.observe(container);
+
+    return () => {
+      sizeToContainer.disconnect();
+      cancelAnimationFrame(hoverFrame);
+      map.remove();
+      mapRef.current = null;
+    };
   }, []);
 
   // Day/Night
@@ -1627,7 +1910,7 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
       }
       return filtered.map((f: any) => ({
         type: 'Feature' as const, geometry: { type: 'Point' as const, coordinates: [f.lng, f.lat] },
-        properties: { callsign: f.callsign, heading: f.heading || 0, alt: f.alt, model: f.model, speed_knots: f.speed_knots, registration: f.registration, icao24: f.icao24 },
+        properties: { callsign: f.callsign, heading: f.heading || 0, alt: f.alt, model: f.model, speed_knots: f.speed_knots, registration: f.registration, icao24: f.icao24, squawk: f.squawk, grounded: f.grounded, aircraft_category: f.aircraft_category },
       }));
     };
     setGeo('flights', activeLayers.flights ? toFeatures(data.commercial_flights, 10) : []);
@@ -1695,6 +1978,15 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
       updateMapIcon('plane-grey', palette.flightUnknown, 24);
     }, [mapReady, palette]);
 
+  // OI's arcs take their three tones from the Style Studio (violet, magenta, indigo unless changed).
+  useEffect(() => {
+    oiGlobeRef.current?.setColors({ support: palette.oiSupport, oppose: palette.oiOppose, neutral: palette.oiNeutral });
+  }, [palette.oiSupport, palette.oiOppose, palette.oiNeutral]);
+  // Network Intel's links are OI arcs in a colour of their own: black unless changed.
+  useEffect(() => {
+    netArcsRef.current?.setColor(palette.netIntel);
+  }, [palette.netIntel]);
+
     /* Cameras are circles and a label, so no image to rebuild — the colour is
        a paint property on each. */
     useEffect(() => {
@@ -1702,6 +1994,9 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
       const map = mapRef.current;
       if (map.getLayer('cctv-dots')) map.setPaintProperty('cctv-dots', 'circle-color', palette.cctv);
       if (map.getLayer('cctv-label')) map.setPaintProperty('cctv-label', 'text-color', palette.cctv);
+      const picked = getComputedStyle(document.body).getPropertyValue('--gold-primary').trim();
+      if (picked && map.getLayer('cctv-picked-ring')) map.setPaintProperty('cctv-picked-ring', 'circle-stroke-color', picked);
+      if (picked && map.getLayer('cctv-picked-slot')) map.setPaintProperty('cctv-picked-slot', 'text-color', picked);
     }, [mapReady, palette.cctv]);
 
   // ── DECOUPLED LAYER RENDERERS (Performance Optimized) ──
@@ -1747,8 +2042,6 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
     if (!mapReady) return;
     const sats = data.satellites || [];
     const al = activeLayers as any;
-    const at = Date.parse(data.satellites_at ?? '');
-    satEpochRef.current = Number.isFinite(at) ? at : null;
     
     // If 'All Satellites' is on, show everything
     if (al.satellites) {
@@ -1780,7 +2073,7 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
     satRowsRef.current = filtered;
     satLayerRef.current?.setPoints(toSatPoints(filtered));
     resyncSatSelection(filtered);
-  }, [mapReady, data.satellites, activeLayers.satellites, (activeLayers as any).sat_comms, (activeLayers as any).sat_military, (activeLayers as any).sat_navigation, (activeLayers as any).sat_earth, (activeLayers as any).sat_science, data.satellites_at, setGeo, toSatPoints, resyncSatSelection, clearSat]);
+  }, [mapReady, data.satellites, activeLayers.satellites, (activeLayers as any).sat_comms, (activeLayers as any).sat_military, (activeLayers as any).sat_navigation, (activeLayers as any).sat_earth, (activeLayers as any).sat_science, setGeo, toSatPoints, resyncSatSelection, clearSat]);
 
   useEffect(() => {
     if (!mapReady) return;
@@ -1833,21 +2126,25 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
   // Malware Threats
   useEffect(() => {
     if (!mapReady) return;
-    setGeo('malware-nodes', activeLayers.malware && data.malware_threats ? data.malware_threats.map((t: any) => ({
+    const threats: any[] = activeLayers.malware && data.malware_threats ? data.malware_threats : [];
+    // How many hosts on the map share each family, for the popup's word on the arcs.
+    const kin = new Map<string, number>();
+    for (const t of threats) kin.set(t.malware?.toLowerCase(), (kin.get(t.malware?.toLowerCase()) ?? 0) + 1);
+    setGeo('malware-nodes', threats.map((t: any) => ({
       type: 'Feature',
       geometry: { type: 'Point', coordinates: [t.lng, t.lat] },
       properties: {
-        ip: t.ip, malware: t.malware, status: t.status, threat_type: t.threat_type,
+        ip: t.ip, malware: t.malware, threat_type: t.threat_type,
         country: t.country, city: t.city, port: t.port,
         asn: t.asn, as_name: t.as_name,
-        // How many live malicious URLs this host serves — the dot is sized by
-        // it, so a box distributing forty payloads reads bigger than one.
-        url_count: t.url_count ?? 1,
+        // How many listings point at this host — the dot is sized by it.
+        listings: t.listings ?? 1,
+        family_hosts: kin.get(t.malware?.toLowerCase()) ?? 1,
         first_seen: t.first_seen, last_seen: t.last_seen,
-        reference: t.reference, reporter: t.reporter,
+        reference: t.reference, source: t.source,
         detected_at: t.detected_at ?? 0,
       },
-    })) : []);
+    })));
   }, [mapReady, data.malware_threats, activeLayers.malware, setGeo]);
 
   /* Detections that landed while the operator was watching get a ring for a
@@ -1892,110 +2189,58 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
     return () => { clearInterval(timer); setGeo('malware-new', []); };
   }, [mapReady, data.malware_threats, activeLayers.malware, setGeo]);
 
-  // Network Mesh Generation (Nearest Neighbor Lattice)
+  /* ── NETWORK INTEL LINKS ── hosts of the same malware family, joined by OI's
+     own arcs (see lib/net-intel-arcs). They used to be a lattice that tied
+     each host to the next two in the list, whatever they were. */
   useEffect(() => {
-    if (!mapReady) return;
-    const meshLinks: any[] = [];
-    
-    // Generate Malware Botnet Mesh
-    if (activeLayers.malware && data.malware_threats && data.malware_threats.length > 1) {
-      const nodes = data.malware_threats;
-      for (let i = 0; i < nodes.length; i++) {
-        // Connect each to next 2 for a global web
-        for (let j = 1; j <= 2; j++) {
-          const target = nodes[(i + j) % nodes.length];
-          meshLinks.push({
-            type: 'Feature',
-            geometry: { type: 'LineString', coordinates: [[nodes[i].lng, nodes[i].lat], [target.lng, target.lat]] },
-            properties: { threat_type: 'malware' }
-          });
-        }
-      }
-    }
-    setGeo('network-mesh', meshLinks);
-  }, [mapReady, activeLayers.malware, data.malware_threats, setGeo]);
+    if (!mapReady || !mapRef.current) return;
+    const arcs = attachNetIntelArcs(mapRef.current);
+    arcs.setColor(paletteRef.current.netIntel);
+    netArcsRef.current = arcs;
+    return () => { netArcsRef.current = null; arcs.destroy(); };
+  }, [mapReady]);
+  useEffect(() => {
+    const al = activeLayers as any;
+    netArcsRef.current?.set([
+      ...(activeLayers.malware && data.malware_threats ? data.malware_threats : []),
+      // Botnet C2 hosts join the same families. Only those placed by their own
+      // address: a line to a country centroid would end somewhere the host is not.
+      ...(al.cyber_attacks && data.cyber_attacks ? data.cyber_attacks : [])
+        .filter((c: any) => c.location_precision === 'city' && c.malware)
+        .map((c: any) => ({ ip: c.ip, lng: c.lng, lat: c.lat, malware: c.malware, asn: c.as_number })),
+    ]);
+  }, [mapReady, activeLayers.malware, (activeLayers as any).cyber_attacks, data.malware_threats, data.cyber_attacks]);
 
-  // ══ LIVE CYBER ATTACKS — Threat network with real-time flow animation ══
-  const cyberAnimRef = useRef<number>(0);
-
+  /* ══ BOTNET C2 INFRASTRUCTURE ══
+     Static dots, no animation. The arcs that used to fly across this layer
+     were drawn between a fabricated attacker origin and the C2's country, and
+     the marching-ants animation read as traffic that no source had observed.
+     A blocklist has no motion in it. */
   useEffect(() => {
     if (!mapReady || !mapRef.current) return;
     const al = activeLayers as any;
-    const attacks = data.cyber_attacks;
+    const indicators = data.cyber_attacks;
 
-    // Clean up when toggled off or no data
-    if (!al.cyber_attacks || !attacks?.length) {
-      cancelAnimationFrame(cyberAnimRef.current);
-      setGeo('cyber-arcs', []);
+    if (!al.cyber_attacks || !indicators?.length) {
       setGeo('cyber-heads', []);
-      setGeo('cyber-impacts', []);
       return;
     }
 
-    // Build static GeoJSON features (dots stay clickable)
-    const dots: any[] = [];
-    const srcGlows: any[] = [];
-    const lines: any[] = [];
-
-    for (const a of attacks) {
-      dots.push({
+    // A C2 with neither a geolocation nor a known country has no honest position on a map.
+    const dots = indicators
+      .filter((c: any) => typeof c.lng === 'number' && typeof c.lat === 'number')
+      .map((c: any) => ({
         type: 'Feature',
-        geometry: { type: 'Point', coordinates: [a.dst_lng, a.dst_lat] },
+        geometry: { type: 'Point', coordinates: [c.lng, c.lat] },
         properties: {
-          malware: a.malware, action: a.action, target_ip: a.target_ip,
-          target_country: a.target_country, port: a.port, severity: a.severity,
-          status: a.status,
-          src_lat: a.src_lat.toFixed(2), src_lng: a.src_lng.toFixed(2),
-          dst_lat: a.dst_lat.toFixed(2), dst_lng: a.dst_lng.toFixed(2),
+          id: c.id, ip: c.ip, port: c.port, malware: c.malware, status: c.status,
+          hostname: c.hostname, country: c.country, city: c.city, as_number: c.as_number, as_name: c.as_name,
+          first_seen: c.first_seen, last_online: c.last_online, location_precision: c.location_precision,
+          source: c.source, reference: c.reference, reporter: c.reporter,
         },
-      });
-      srcGlows.push({
-        type: 'Feature',
-        geometry: { type: 'Point', coordinates: [a.src_lng, a.src_lat] },
-        properties: { severity: a.severity },
-      });
-      lines.push({
-        type: 'Feature',
-        geometry: { type: 'LineString', coordinates: [[a.src_lng, a.src_lat], [a.dst_lng, a.dst_lat]] },
-        properties: { malware: a.malware, severity: a.severity },
-      });
-    }
+      }));
 
     setGeo('cyber-heads', dots);
-    setGeo('cyber-impacts', srcGlows);
-    setGeo('cyber-arcs', lines);
-
-    // Animate: aggressive marching-ants with fast dash cycling
-    const map = mapRef.current;
-    let step = 0;
-    function animateFlow() {
-      step++;
-      if (!map) return;
-      try {
-        // Fast cycling dash pattern — creates visible movement along the line
-        const phase = (step * 0.15) % 6;
-        map.setPaintProperty('cyber-arcs-flow', 'line-dasharray', [2, 3 + phase * 0.4]);
-
-        // Alternate opacity on the core line for flicker effect
-        const coreFlicker = 0.55 + Math.sin(step * 0.05) * 0.15;
-        map.setPaintProperty('cyber-arcs-core', 'line-opacity', coreFlicker);
-
-        // Pulse target dots — breathing black nodes
-        const pulse = 1.5 + Math.sin(step * 0.1) * 0.6;
-        map.setPaintProperty('cyber-heads', 'circle-stroke-width', pulse);
-        map.setPaintProperty('cyber-heads', 'circle-stroke-color',
-          step % 30 < 15 ? '#222222' : '#444444'
-        );
-
-        // Pulse source glow — dark breathing aura
-        const glowPulse = 0.06 + Math.sin(step * 0.07) * 0.04;
-        map.setPaintProperty('cyber-impacts', 'circle-opacity', glowPulse);
-      } catch {}
-      cyberAnimRef.current = requestAnimationFrame(animateFlow);
-    }
-    cyberAnimRef.current = requestAnimationFrame(animateFlow);
-
-    return () => cancelAnimationFrame(cyberAnimRef.current);
   }, [mapReady, (activeLayers as any).cyber_attacks, data.cyber_attacks, setGeo]);
 
 
@@ -2004,6 +2249,14 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
     if (!mapReady) return;
     setGeo('cctv', activeLayers.cctv && data.cameras ? data.cameras.map((c: any) => ({ type: 'Feature', geometry: { type: 'Point', coordinates: [c.lng, c.lat] }, properties: { id: c.id, name: c.name, city: c.city, country: c.country, source: c.source, feed_url: c.feed_url, stream_url: c.stream_url, stream_type: c.stream_type, external_url: c.external_url } })) : []);
   }, [mapReady, data.cameras, activeLayers.cctv, setGeo]);
+
+  // The cameras on the camera wall, numbered as their tiles are.
+  useEffect(() => {
+    if (!mapReady) return;
+    setGeo('cctv-picked', pickedCameras
+      .map((c, i) => ({ type: 'Feature', geometry: { type: 'Point', coordinates: [Number(c.lng), Number(c.lat)] }, properties: { id: c.id, slot: i + 1 } }))
+      .filter(f => f.geometry.coordinates.every(Number.isFinite)));
+  }, [mapReady, pickedCameras, setGeo]);
 
   useEffect(() => {
     if (!mapReady) return;
@@ -2084,6 +2337,72 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
     setGeo('live-news', activeLayers.live_news && data.live_feeds ? data.live_feeds.map((f: any) => ({ type: 'Feature', geometry: { type: 'Point', coordinates: [f.lng, f.lat] }, properties: { name: f.name, city: f.city, country: f.country, url: f.url, category: f.category, embed_allowed: f.embed_allowed !== false } })) : []);
   }, [mapReady, data.live_feeds, activeLayers.live_news, setGeo]);
 
+  // Live Alert pins. Kept whole in the ref even when the layer is off, so the
+  // feed's locate button can still open a report's pin.
+  useEffect(() => {
+    if (!mapReady) return;
+    const reports: PinnedReport[] = Array.isArray(data.alert_pins) ? data.alert_pins : [];
+    /* The feed hides what its filters exclude; the map follows it, so a search
+       or a theatre filter narrows the pins to the reports being read. */
+    const shown = alertPinIds ? new Set(alertPinIds) : null;
+    const now = Date.now();
+
+    const placed = reports.flatMap((n): { n: PinnedReport; lat: number; lng: number }[] => {
+      if (!n?.place || !Array.isArray(n.coords)) return [];
+      const [lat, lng] = n.coords;
+      if (!Number.isFinite(lat) || !Number.isFinite(lng)) return [];
+      if (shown && !shown.has(n.id)) return [];
+      return [{ n, lat, lng }];
+    });
+
+    // How many reports name each place, so a town can say it carries several.
+    const perPlace = new Map<string, number>();
+    for (const { lat, lng } of placed) {
+      const key = `${lat},${lng}`;
+      perPlace.set(key, (perPlace.get(key) ?? 0) + 1);
+    }
+
+    alertPinsRef.current = placed.map(({ n, lat, lng }): AlertPinFeature => ({
+      type: 'Feature',
+      geometry: { type: 'Point', coordinates: [lng, lat] },
+      properties: {
+        id: n.id,
+        kind: n.alert_kind === 'rocket' || n.alert_kind === 'event' ? n.alert_kind : 'news',
+        stack: perPlace.get(`${lat},${lng}`) ?? 1,
+        fresh: now - Date.parse(n.published) < ALERT_FRESH_MS,
+        title: n.title,
+        source_name: n.source_name,
+        lean: n.lean ?? '',
+        published: n.published,
+        link: n.link ?? '',
+        place_name: n.place!.name,
+        place_label: n.place!.label,
+        precision: n.place!.precision,
+        media_kind: n.media?.kind ?? '',
+        video: n.media?.video ?? '',
+        thumb: n.media?.thumb ?? '',
+        duration: n.media?.duration ?? '',
+      },
+    }));
+    setGeo('alert-pins', activeLayers.alert_pins ? alertPinsRef.current : []);
+  }, [mapReady, data.alert_pins, activeLayers.alert_pins, alertPinIds, setGeo]);
+
+  /* The newest reports pulse, so something that just landed catches the eye
+     without the other pins moving. Same 200ms tick the malware ring uses. */
+  useEffect(() => {
+    if (!mapReady || !mapRef.current || !activeLayers.alert_pins) return;
+    const map = mapRef.current;
+    const tick = () => {
+      try {
+        map.setPaintProperty('alert-pin-pulse', 'circle-radius', 9 + Math.sin(Date.now() / 260) * 3.5);
+        map.setPaintProperty('alert-pin-pulse', 'circle-stroke-opacity', 0.55 + Math.sin(Date.now() / 260) * 0.25);
+      } catch { /* style not settled yet */ }
+    };
+    tick();
+    const timer = setInterval(tick, 200);
+    return () => clearInterval(timer);
+  }, [mapReady, activeLayers.alert_pins]);
+
 
   useEffect(() => {
     if (!mapReady) return;
@@ -2097,34 +2416,24 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
         const conflictData = await res.json();
         if (cancelled) return;
 
-        // Zone anchor markers (war/high/elevated labels)
+        /* One marker per zone. The headlines that mention a zone are listed in
+           its popup, not plotted: a headline names a place, not where on the
+           map something happened. */
         const zoneFeatures = (conflictData.zones || []).map((z: any) => ({
           type: 'Feature' as const,
           geometry: { type: 'Point' as const, coordinates: [z.lng, z.lat] },
-          properties: { 
-            label: z.label, 
-            severity: z.severity, 
-            description: `${z.description}${z.eventCount > 0 ? ` [${z.eventCount} live events detected]` : ''}`,
+          properties: {
+            label: z.label,
+            severity: z.severity,
+            description: z.description,
             sourceUrl: z.sourceUrl,
-            eventCount: z.eventCount,
+            headlineCount: z.headlineCount ?? 0,
+            // Feature properties come back flat, so the list travels as JSON.
+            headlines: JSON.stringify((z.headlines || []).slice(0, 4)),
           },
         }));
 
-        // Individual live conflict events (scatter dots across conflict zones)
-        const eventFeatures = (conflictData.liveEvents || [])
-          .filter((e: any) => e.lat && e.lng)
-          .map((e: any) => ({
-            type: 'Feature' as const,
-            geometry: { type: 'Point' as const, coordinates: [e.lng, e.lat] },
-            properties: { 
-              label: (e.title || 'CONFLICT EVENT').substring(0, 60).toUpperCase(),
-              severity: 'war',
-              description: e.title || 'Live conflict event detected by GDELT.',
-              sourceUrl: e.url || '',
-            },
-          }));
-
-        setGeo('conflict-zones', [...zoneFeatures, ...eventFeatures]);
+        setGeo('conflict-zones', zoneFeatures);
       } catch (e) {
         // Fallback: if API fails, use minimal known zones
         const FALLBACK_ZONES = [
@@ -2164,8 +2473,7 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
     setVis(['cf-attack-dots','cf-attack-label'], (activeLayers as any).cf_attacks);
 
     setVis(['malware-glow','malware-dots','malware-label','malware-new-ring'], activeLayers.malware);
-    setVis(['network-mesh-atmo', 'network-mesh-glow', 'network-mesh-core'], activeLayers.internet_outages || activeLayers.malware);
-    setVis(['cyber-arcs-atmo','cyber-arcs-glow','cyber-arcs-core','cyber-arcs-flow','cyber-heads','cyber-impacts','cyber-labels'], (activeLayers as any).cyber_attacks);
+    setVis(['cyber-heads','cyber-labels'], (activeLayers as any).cyber_attacks);
     setVis(['day-night-fill'], activeLayers.day_night);
     setVis(['fl-commercial'], activeLayers.flights);
     setVis(['fl-private'], activeLayers.private);
@@ -2179,6 +2487,7 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
     setVis(['choke-glow','choke-dots','choke-label'], activeLayers.maritime);
     setVis(['ship-dots','ship-label'], activeLayers.maritime);
     setVis(['news-glow','news-dots','news-label'], activeLayers.live_news);
+    setVis(['alert-pin-glow','alert-pin-dots','alert-pin-label','alert-pin-pulse','alert-pin-selected'], activeLayers.alert_pins);
     setVis(['conflict-icons'], activeLayers.conflict_zones !== false);
 
     setVis(['balloon-dots','balloon-label'], activeLayers.balloons);
@@ -2281,31 +2590,47 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
   useEffect(() => {
     if (!mapReady || !mapRef.current) return;
     const map = mapRef.current;
-    try {
-      const projectionChanged = applyMapProjection(map, projection, terrainEnabled);
-      const configureSky = projectionChanged || !containerRef.current?.dataset.mapProjection;
-      if (containerRef.current) containerRef.current.dataset.mapProjection = projection;
-      if (projection === 'globe') {
-        // The overview globe's resting tilt, which used to be the initial
-        // pitch. Only on a real projection change, so toggling terrain never
-        // re-tilts a camera the user has already placed.
-        if (configureSky && map.getPitch() < 0.5) map.easeTo({ pitch: 20, duration: 1200 });
-        try {
-          if (configureSky) map.setSky({
-            'sky-color': '#04040A',
-            'sky-horizon-blend': 0.5,
-            'horizon-color': '#0a0a1a',
-            'horizon-fog-blend': 0.3,
-            'fog-color': '#04040A',
-            'fog-ground-blend': 0.9,
-          });
-        } catch (e) { console.warn('[OSIRIS] Suppressed error:', e instanceof Error ? e.message : e); }
-      } else {
-        if (map.getPitch() > 0.5) map.easeTo({ pitch: 0, duration: 350 });
+    const apply = () => {
+      try {
+        const previousMode = containerRef.current?.dataset.mapProjection;
+        const projectionChanged = applyMapProjection(map, projection, terrainEnabled);
+        const configureSky = projectionChanged || !previousMode;
+        if (containerRef.current) containerRef.current.dataset.mapProjection = projection;
+        if (projection === 'globe') {
+          // The overview globe's resting tilt, which used to be the initial
+          // pitch. Only when arriving from the flat map (or at start): terrain
+          // swaps the globe's projection too, and must never re-tilt a camera
+          // the user has already placed.
+          if (previousMode !== projection && map.getPitch() < 0.5) map.easeTo({ pitch: 20, duration: 1200 });
+          try {
+            if (configureSky) map.setSky({
+              'sky-color': '#04040A',
+              'sky-horizon-blend': 0.5,
+              'horizon-color': '#0a0a1a',
+              'horizon-fog-blend': 0.3,
+              'fog-color': '#04040A',
+              'fog-ground-blend': 0.9,
+            });
+          } catch (e) { console.warn('[OSIRIS] Suppressed error:', e instanceof Error ? e.message : e); }
+        } else {
+          if (map.getPitch() > 0.5) map.easeTo({ pitch: 0, duration: 350 });
+        }
+      } catch (e) {
+        console.warn('Projection switch failed:', e);
       }
-    } catch (e) {
-      console.warn('Projection switch failed:', e);
+    };
+    // Switched-off terrain eases away first. Keep its projection until it is
+    // gone, so the globe never has to draw that terrain for those frames.
+    if (!terrainEnabled && map.getTerrain()) {
+      const onTerrain = () => {
+        if (map.getTerrain()) return;
+        map.off('terrain', onTerrain);
+        apply();
+      };
+      map.on('terrain', onTerrain);
+      return () => { map.off('terrain', onTerrain); };
     }
+    apply();
   }, [mapReady, projection, terrainEnabled]);
 
   // Terrain loads only at regional zooms; globe overview stays inexpensive.
@@ -2331,7 +2656,13 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
   // Fly-to
   useEffect(() => {
     if (!mapReady || !mapRef.current || !flyToLocation) return;
-    mapRef.current.flyTo({ center: [flyToLocation.lng, flyToLocation.lat], zoom: flyToLocation.zoom ?? 8, duration: 2000 });
+    const map = mapRef.current;
+    map.flyTo({ center: [flyToLocation.lng, flyToLocation.lat], zoom: flyToLocation.zoom ?? 8, duration: flyToLocation.duration ?? 2000 });
+    const alertId = flyToLocation.alertId;
+    if (!alertId) return;
+    const open = () => openAlertPinRef.current?.(alertId);
+    map.once('moveend', open);
+    return () => { map.off('moveend', open); };
   }, [mapReady, flyToLocation]);
 
   // 3D buildings are independent of the elevation renderer.
@@ -2342,20 +2673,29 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
 
     try {
       if (enabled) {
-        // CARTO's already-loaded vector tiles include the building footprints
-        // and render heights. No second worldwide vector source is needed.
+        // The basemap's already-loaded vector tiles include the building footprints
+        // and heights. No second worldwide vector source is needed. Basemaps
+        // name the source and schema differently (openmaptiles/building with
+        // render_height, protomaps/buildings with height), so take both
+        // names from the style's own building layer.
+        const basemapBuildings = map.getStyle().layers.find(
+          (l): l is maplibregl.FillLayerSpecification =>
+            l.type === 'fill' && /^buildings?$/.test(l['source-layer'] ?? ''),
+        );
+        const height: maplibregl.ExpressionSpecification = ['coalesce', ['get', 'height'], ['get', 'render_height'], 5];
+        const minHeight: maplibregl.ExpressionSpecification = ['coalesce', ['get', 'min_height'], ['get', 'render_min_height'], 0];
 
         // ── 3D BUILDING EXTRUSION LAYER ──
-        if (!map.getLayer('osiris-3d-buildings')) {
+        if (basemapBuildings && !map.getLayer('osiris-3d-buildings')) {
           map.addLayer({
             id: 'osiris-3d-buildings',
-            source: 'carto',
-            'source-layer': 'building',
+            source: basemapBuildings.source,
+            'source-layer': basemapBuildings['source-layer'],
             type: 'fill-extrusion',
             minzoom: 14.5,
             paint: {
               'fill-extrusion-color': [
-                'interpolate', ['linear'], ['get', 'render_height'],
+                'interpolate', ['linear'], height,
                 0, '#1a1a2e',
                 20, '#16213e',
                 50, '#0f3460',
@@ -2365,12 +2705,12 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
               'fill-extrusion-height': [
                 'interpolate', ['linear'], ['zoom'],
                 14.5, 0,
-                15.5, ['get', 'render_height']
+                15.5, height
               ],
               'fill-extrusion-base': [
                 'interpolate', ['linear'], ['zoom'],
                 14.5, 0,
-                15.5, ['get', 'render_min_height']
+                15.5, minHeight
               ],
               'fill-extrusion-opacity': [
                 'interpolate', ['linear'], ['zoom'],
@@ -2425,6 +2765,93 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
       console.warn('Style switch failed:', e);
     }
   }, [mapReady, mapStyle]);
+
+  // Live Clouds — NOAA's satellite mosaic, hung at cloud altitude over the
+  // ground; see lib/live-clouds-layer. Under the night shade and every marker.
+  // On the map they also sit under the place names, as on any weather map, so
+  // a storm never hides a city's name; on SAT they go above the imagery, which
+  // covers those names anyway. Nothing is fetched until the layer is first
+  // switched on, and switching it off frees what it held on the GPU.
+  useEffect(() => {
+    if (!mapReady || !mapRef.current) return;
+    const map = mapRef.current;
+    if (!activeLayers.live_clouds) {
+      if (map.getLayer(CLOUDS_LAYER)) map.removeLayer(CLOUDS_LAYER);
+      if (map.getLayer(CLOUDS_CREDIT)) map.removeLayer(CLOUDS_CREDIT);
+      cloudLayerRef.current = null;
+      return;
+    }
+    if (!cloudLayerRef.current || !map.getLayer(CLOUDS_LAYER)) {
+      cloudLayerRef.current = createCloudLayer(CLOUDS_LAYER);
+      map.addLayer(cloudLayerRef.current, 'day-night-fill');
+    }
+    const clouds = cloudLayerRef.current;
+    clouds.setFrame(frameTime());
+    // MapLibre credits the sources its visible layers draw from. The clouds
+    // come from no source of its own, so an empty one carries NOAA's credit.
+    if (!map.getSource(CLOUDS_CREDIT)) map.addSource(CLOUDS_CREDIT, { type: 'geojson', data: EMPTY_FC, attribution: CLOUDS_ATTRIBUTION });
+    if (!map.getLayer(CLOUDS_CREDIT)) map.addLayer({ id: CLOUDS_CREDIT, type: 'circle', source: CLOUDS_CREDIT });
+    const satellite = map.getLayer('satellite-layer') && map.getLayoutProperty('satellite-layer', 'visibility') !== 'none';
+    // Place names, not the first label: some basemaps draw water names below their roads and borders.
+    const firstLabel = map.getStyle().layers.find(layer => layer.type === 'symbol' && /^places?$/.test(layer['source-layer'] ?? ''))?.id;
+    map.moveLayer(CLOUDS_LAYER, satellite || !firstLabel ? 'day-night-fill' : firstLabel);
+    // A new frame lands every hour; move to it once it is up.
+    const refresh = setInterval(() => clouds.setFrame(frameTime()), 5 * 60_000);
+    return () => clearInterval(refresh);
+  }, [mapReady, activeLayers.live_clouds, mapStyle]);
+
+  // Rain — RainViewer's radar mosaic, keyless, its last two hours as a loop.
+  // RainBar (rendered below) adds the frames and holds their time slider.
+
+  // Wind — NOAA GFS surface wind as moving trails, through time. WindBar draws
+  // it and holds the time slider; this only credits the source while it's on.
+  useEffect(() => {
+    if (!mapReady || !mapRef.current) return;
+    const map = mapRef.current;
+    if (!activeLayers.wind) {
+      if (map.getLayer('wind-credit')) map.removeLayer('wind-credit');
+      if (map.getSource('wind-credit')) map.removeSource('wind-credit');
+      return;
+    }
+    if (!map.getSource('wind-credit')) map.addSource('wind-credit', { type: 'geojson', data: EMPTY_FC, attribution: WIND_ATTRIBUTION });
+    if (!map.getLayer('wind-credit')) map.addLayer({ id: 'wind-credit', type: 'circle', source: 'wind-credit' });
+  }, [mapReady, activeLayers.wind, mapStyle]);
+
+  // OSIRIS OI — a prediction drawn as it happens: actors, the events of the
+  // simulated worlds and arcs through the sky (see lib/oi/globe). The page feeds it
+  // run state directly, so the map does not re-render on every event; the
+  // layer re-adds itself after a style change.
+  useEffect(() => {
+    if (!mapReady || !mapRef.current) return;
+    const globe = attachOi(mapRef.current, {
+      onSelect: key => onOiSelectRef.current?.(key),
+      onHover: hover => onOiHoverRef.current?.(hover),
+      onFollowChange: following => onOiFollowRef.current?.(following),
+    });
+    globe.setColors({ support: paletteRef.current.oiSupport, oppose: paletteRef.current.oiOppose, neutral: paletteRef.current.oiNeutral });
+    oiGlobeRef.current = globe;
+    onOiGlobeRef.current?.(globe);
+    return () => {
+      oiGlobeRef.current = null;
+      onOiGlobeRef.current?.(null);
+      globe.destroy();
+    };
+  }, [mapReady]);
+
+  // OI Assist's marks: attached once the map is up, fed whatever the assistant marks.
+  const highlighterRef = useRef<Highlighter | null>(null);
+  const oiHighlightRef = useRef(oiHighlight);
+  useEffect(() => {
+    if (!mapReady || !mapRef.current) return;
+    const h = attachHighlights(mapRef.current);
+    h.set(oiHighlightRef.current);
+    highlighterRef.current = h;
+    return () => { highlighterRef.current = null; h.destroy(); };
+  }, [mapReady]);
+  useEffect(() => {
+    oiHighlightRef.current = oiHighlight;
+    highlighterRef.current?.set(oiHighlight);
+  }, [oiHighlight]);
 
   // ── DRAWN POLYGONS ──
   useEffect(() => {
@@ -2795,7 +3222,7 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
         layout: {
           'text-field': ['get', 'label'],
           'text-size': 11,
-          'text-font': ['Open Sans Bold'],
+          'text-font': ['Noto Sans Bold'],
           'text-offset': [0, 1.6],
           'text-allow-overlap': true,
         },
@@ -2857,6 +3284,19 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
       }
     });
   }, [mapReady, arcgisLayers]);
+
+  // ── LIDAR TERRAIN (ArcGIS panel) ──
+  useEffect(() => {
+    if (!mapReady || !mapRef.current) return;
+    const map = mapRef.current;
+    if (lidar?.relief) installReliefProtocol(maplibregl.addProtocol);
+    try {
+      syncLidarLayers(map, lidar, prevLidarRef.current);
+      prevLidarRef.current = lidar ?? null;
+    } catch (e) {
+      console.warn('[OSIRIS] lidar overlay failed:', e);
+    }
+  }, [mapReady, lidar]);
 
   // ── LOCAL GEO API LAYERS ──
   useEffect(() => {
@@ -3094,6 +3534,28 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
     drawApplyRef.current?.({ type: drawCommand.action } as DrawAction);
   }, [drawCommand]);
 
+  // ── LIVE TRANSIT ── see lib/transit-layer: it draws, polls and animates on its own.
+  const onTransitStatusRef = useRef(onTransitStatus);
+  useEffect(() => { onTransitStatusRef.current = onTransitStatus; }, [onTransitStatus]);
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!mapReady || !map || !activeLayers.transit) return;
+    const detach = attachTransit(map, {
+      // Through the map's one popup, so opening a vehicle closes any other card.
+      openPopup: (lngLat, html, anchor) => {
+        popupRef.current?.remove();
+        popupRef.current = new maplibregl.Popup({ closeButton: true, maxWidth: '420px', offset: 14, ...(anchor ? { anchor } : {}) }).setLngLat(lngLat).setHTML(html).addTo(map);
+        return popupRef.current;
+      },
+      onStatus: status => onTransitStatusRef.current?.(status),
+      clickableLayers: CLICKABLE_LAYERS,
+    });
+    return () => {
+      detach();
+      onTransitStatusRef.current?.(null);
+    };
+  }, [mapReady, activeLayers.transit]);
+
   // ── MAP CENTER REPORTING ──
   useEffect(() => {
     if (!mapReady || !mapRef.current) return;
@@ -3125,6 +3587,25 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
     return () => window.removeEventListener('keydown', onKey);
   }, [selectedSat, clearSat]);
 
+  useEffect(() => {
+    if (!selectedAircraft) return;
+    const onKey = (ev: KeyboardEvent) => { if (ev.key === 'Escape') clearAircraft(); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [selectedAircraft, clearAircraft]);
+
+  // Zooming past the ceiling takes the satellites off the map, so a readout
+  // left over from before the zoom would be describing something no longer
+  // there — and its ring and orbit are already gone.
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!mapReady || !map || !selectedSat) return;
+    const onZoom = () => { if (map.getZoom() > SAT_MAX_ZOOM) clearSat(); };
+    onZoom();
+    map.on('zoomend', onZoom);
+    return () => { map.off('zoomend', onZoom); };
+  }, [mapReady, selectedSat, clearSat]);
+
   return (
     <>
       <div ref={containerRef} className="absolute inset-0 w-full h-full" />
@@ -3151,8 +3632,26 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
           })}
         />
       )}
-      {selectedSat && <SatelliteCard sat={selectedSat} onClose={clearSat} />}
+      {/* Keyed by satellite, so a new selection starts with no live figures
+          from the last one. */}
+      {selectedAircraft && (
+        <AircraftCard key={selectedAircraft.icao24} ac={selectedAircraft} onClose={clearAircraft} onMap={onAircraftMap} />
+      )}
+      {selectedSat && (
+        <SatelliteCard
+          key={selectedSat.noradId ?? selectedSat.name}
+          sat={selectedSat}
+          onClose={clearSat}
+          onLive={onSatLive}
+        />
+      )}
       {mapReady && <MapControls mapRef={mapRef} onInteract={onFollowInterrupt} />}
+      {mapReady && (activeLayers.wind || activeLayers.rain) && (
+        <div className={DOCK}>
+          {activeLayers.wind && <WindBar mapRef={mapRef} controls={!!activeLayers.wind_controls} particles={!!activeLayers.wind_particles} onOff={() => onLayerOff?.('wind')} />}
+          {activeLayers.rain && <RainBar mapRef={mapRef} mapStyle={mapStyle} controls={!!activeLayers.rain_controls} onOff={() => onLayerOff?.('rain')} />}
+        </div>
+      )}
     </>
   );
 }
