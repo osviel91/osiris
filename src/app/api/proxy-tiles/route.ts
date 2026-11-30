@@ -16,9 +16,9 @@ export async function GET(request: NextRequest) {
     }
 
     const response = await fetch(targetUrl.toString(), { signal: AbortSignal.timeout(15000),
+      // Let fetch send its default User-Agent: CARTO rejects the custom proxy one.
       headers: {
         'Accept': '*/*',
-        'User-Agent': 'Osiris-Tile-Proxy/1.0',
       },
       // Using Next.js fetch cache options to heavily cache tiles locally
       next: {
