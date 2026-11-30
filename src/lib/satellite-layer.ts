@@ -49,6 +49,18 @@ const KM_TO_M = 1000;
  * This is a display transform, not a measurement. The popup shows the real
  * altitude in kilometres.
  */
+/*
+ * The zoom past which satellites are neither drawn nor clickable.
+ *
+ * A satellite is drawn at a display altitude of hundreds of kilometres, which
+ * is a sensible place for it while the view covers a country or more. Zoomed
+ * into a city it is nowhere near the street it appears over, and its pick pass
+ * still covers those pixels — so a click meant for a camera was being taken by
+ * a satellite that is not really there. Above this zoom the operator is
+ * looking at the ground, so the layer stands aside.
+ */
+export const SAT_MAX_ZOOM = 7;
+
 const FLOOR_KM = 620;      // clears the globe depth test
 const CEILING_KM = 2500;   // stays inside the frustum at world zoom
 const MIN_ALT_KM = 150;    // lowest catalogue altitude that still orbits
@@ -129,23 +141,52 @@ void main() {
  *
  * The instance index is written straight out as a colour. gl_InstanceID means
  * no extra attribute is needed.
+ *
+ * A satellite is clickable exactly where it is seen: the target is the drawn
+ * marker, no wider, and one hidden behind the planet is not a target at all.
+ * The visible pass hides those with the globe's depth, which this buffer does
+ * not have, so they are tested against the planet here instead (the same
+ * test OI's arcs use). A padded target over a catalogue this dense made
+ * nearly half the globe open a satellite.
  */
 const PICK_VERT = `
 in vec2 a_corner;
 in vec3 a_pos;
 in float a_size;
 uniform vec2 u_viewport;
+uniform int u_selected;
 flat out vec3 v_id;
 out vec2 v_corner;
+bool behindPlanet(vec2 merc, float elevation) {
+#ifdef GLOBE
+  vec4 plane = u_projection_clipping_plane;
+  if (plane.w > -1e-6 || u_projection_transition < 0.999) return false;
+  // The horizon plane is (unit normal toward the camera, -1 / camera distance): the camera, in Earth radii.
+  vec3 cam = plane.xyz * (-1.0 / plane.w);
+  vec3 p = projectToSphere(merc, merc) * (1.0 + elevation / GLOBE_RADIUS);
+  vec3 ray = p - cam;
+  float a = dot(ray, ray);
+  float b = 2.0 * dot(cam, ray);
+  float c = dot(cam, cam) - 1.0;
+  float disc = b * b - 4.0 * a * c;
+  if (disc <= 0.0) return false;
+  float t = (-b - sqrt(disc)) / (2.0 * a);
+  return t > 0.0 && t < 0.9995;
+#else
+  return false;
+#endif
+}
 void main() {
+  v_corner = a_corner;
+  v_id = vec3(0.0);
+  if (behindPlanet(a_pos.xy, a_pos.z)) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
   vec4 clip = projectTileFor3D(a_pos.xy, a_pos.z);
-  // A little larger than the drawn marker: clicking is coarse, and a target
-  // the exact size of a 3px dot is a target nobody can hit.
-  float px = clamp(a_size * 260.0 / max(clip.w, 0.0001), 2.5, 16.0) + 4.0;
+  // The drawn marker's size, the selected one's ring included.
+  float px = clamp(a_size * 260.0 / max(clip.w, 0.0001), 2.5, 16.0);
+  if (gl_InstanceID == u_selected) px += 9.0;
   gl_Position = clip + vec4(a_corner * px / u_viewport * 2.0 * clip.w, 0.0, 0.0);
   int id = gl_InstanceID + 1;   // 0 is reserved for 'nothing here'
   v_id = vec3(float(id & 255), float((id >> 8) & 255), float((id >> 16) & 255)) / 255.0;
-  v_corner = a_corner;
 }`;
 
 const PICK_FRAG = `
@@ -189,6 +230,16 @@ function compile(gl: WebGL2RenderingContext, type: number, src: string): WebGLSh
   return sh;
 }
 
+const VERTEX_STRIDE = 7; // x, y, z, r, g, b, size
+
+/** Writes one satellite's x, y and display elevation at offset `o`. */
+function packPosition(out: Float32Array, o: number, p: { lng: number; lat: number; altKm: number }, exaggeration: number): void {
+  const m = MercatorCoordinate.fromLngLat({ lng: p.lng, lat: p.lat }, 0);
+  out[o] = m.x;
+  out[o + 1] = m.y;
+  out[o + 2] = displayElevation(p.altKm, exaggeration);
+}
+
 /**
  * Builds the interleaved vertex buffer for a set of satellites.
  *
@@ -196,15 +247,11 @@ function compile(gl: WebGL2RenderingContext, type: number, src: string): WebGLSh
  * off-by-one silently puts every satellite at the wrong altitude.
  */
 export function packVertices(points: SatPoint[], exaggeration = 1): Float32Array<ArrayBuffer> {
-  const STRIDE = 7; // x, y, z, r, g, b, size
-  const out = new Float32Array(points.length * STRIDE);
+  const out = new Float32Array(points.length * VERTEX_STRIDE);
   for (let i = 0; i < points.length; i++) {
     const p = points[i];
-    const m = MercatorCoordinate.fromLngLat({ lng: p.lng, lat: p.lat }, 0);
-    const o = i * STRIDE;
-    out[o] = m.x;
-    out[o + 1] = m.y;
-    out[o + 2] = displayElevation(p.altKm, exaggeration);
+    const o = i * VERTEX_STRIDE;
+    packPosition(out, o, p, exaggeration);
     out[o + 3] = ((p.color >> 16) & 0xff) / 255;
     out[o + 4] = ((p.color >> 8) & 0xff) / 255;
     out[o + 5] = (p.color & 0xff) / 255;
@@ -252,6 +299,8 @@ export function createSatelliteLayer(id: string): CustomLayerInterface & {
   setOrbit(segments: { lng: number; lat: number; altKm: number }[][] | null, color?: number): void;
   /** Highlights one index from the last setPoints(); null clears it. */
   setSelected(index: number | null): void;
+  /** Moves one satellite from the last setPoints() to where it is now. */
+  movePoint(index: number, at: { lng: number; lat: number; altKm: number }): void;
 } {
   let gl: WebGL2RenderingContext | null = null;
   let map: MlMap | null = null;
@@ -279,6 +328,8 @@ export function createSatelliteLayer(id: string): CustomLayerInterface & {
   let exaggeration = 1;
   let points: SatPoint[] = [];
   let dirty = false;
+  /** A satellite moved by movePoint(), uploaded alone rather than repacking the catalogue. */
+  let moved: number | null = null;
 
   const link = (prelude: string, define: string, vert: string, frag: string): WebGLProgram => {
     const vs = compile(gl!, gl!.VERTEX_SHADER, `#version 300 es\n${prelude}\n${define}\n${vert}`);
@@ -432,6 +483,13 @@ export function createSatelliteLayer(id: string): CustomLayerInterface & {
       map?.triggerRepaint();
     },
 
+    movePoint(index, at) {
+      if (index < 0 || index >= points.length) return;
+      points[index] = { ...points[index], lng: at.lng, lat: at.lat, altKm: at.altKm };
+      moved = index;
+      map?.triggerRepaint();
+    },
+
     setOrbit(segments, color) {
       orbitSegments = segments;
       if (color !== undefined) orbitColor = color;
@@ -441,7 +499,7 @@ export function createSatelliteLayer(id: string): CustomLayerInterface & {
 
     /**
      * Renders the satellites into an offscreen buffer with each instance
-     * coloured by its index, then reads back the pixels around (x, y).
+     * coloured by its index, then reads back the pixel at (x, y).
      *
      * Coordinates are CSS pixels, as an event reports them; the draw buffer
      * may be larger on a scaled display, so they are converted first.
@@ -465,36 +523,26 @@ export function createSatelliteLayer(id: string): CustomLayerInterface & {
       gl.clearColor(0, 0, 0, 0);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
       gl.disable(gl.BLEND);
-      // No globe in this buffer to occlude against, so depth testing here
-      // would only let satellites hide each other. Nearest-to-cursor wins.
+      // No globe in this buffer to occlude against (the vertex shader drops
+      // the hidden satellites itself), so depth testing here would only let
+      // satellites hide each other.
       gl.disable(gl.DEPTH_TEST);
       gl.useProgram(pickProgram);
       setProjectionUniforms(pickProgram, lastProjection);
       gl.uniform2f(gl.getUniformLocation(pickProgram, 'u_viewport'), w, h);
+      gl.uniform1i(gl.getUniformLocation(pickProgram, 'u_selected'), selected);
       const cornerLoc = bindAttributes(pickProgram);
       gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, count);
       clearDivisors(pickProgram, cornerLoc);
 
-      // Read a small box, not one pixel: a click is never exact, and a marker
-      // a few pixels across is otherwise unhittable.
-      const R = 7;
-      const x0 = Math.max(0, px - R), y0 = Math.max(0, py - R);
-      const bw = Math.min(w - x0, R * 2 + 1), bh = Math.min(h - y0, R * 2 + 1);
+      // Only the pixel under the cursor: a click near a satellite is not a
+      // click on it.
       let best: number | null = null;
-      if (bw > 0 && bh > 0) {
-        const buf = new Uint8Array(bw * bh * 4);
-        gl.readPixels(x0, y0, bw, bh, gl.RGBA, gl.UNSIGNED_BYTE, buf);
-        let bestDist = Infinity;
-        for (let iy = 0; iy < bh; iy++) {
-          for (let ix = 0; ix < bw; ix++) {
-            const o = (iy * bw + ix) * 4;
-            const id = buf[o] | (buf[o + 1] << 8) | (buf[o + 2] << 16);
-            if (id === 0) continue;
-            const dx = x0 + ix - px, dy = y0 + iy - py;
-            const d = dx * dx + dy * dy;
-            if (d < bestDist) { bestDist = d; best = id - 1; }
-          }
-        }
+      if (px >= 0 && px < w && py >= 0 && py < h) {
+        const buf = new Uint8Array(4);
+        gl.readPixels(px, py, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+        const id = buf[0] | (buf[1] << 8) | (buf[2] << 16);
+        if (id !== 0) best = id - 1;
       }
 
       gl.bindFramebuffer(gl.FRAMEBUFFER, prevFbo);
@@ -508,6 +556,15 @@ export function createSatelliteLayer(id: string): CustomLayerInterface & {
       // An inactive satellite layer must not compile three GPU programs on
       // startup or whenever the map switches between globe and flat views.
       if (!points.length) { count = 0; lastProjection = null; return; }
+      /* Zoomed past the ceiling the layer draws nothing, and clearing the
+         projection with it makes pick() answer null as well — so the click
+         goes to whatever is actually on the ground there.
+
+         `count` is left alone. It is how many satellites sit in the GPU
+         buffer, and it is only set again when setPoints() marks the buffer
+         dirty — so zeroing it here meant that after zooming in and back out
+         the layer drew nothing until it was switched off and on again. */
+      if (map && map.getZoom() > SAT_MAX_ZOOM) { lastProjection = null; return; }
       const shader = args?.shaderData;
       if (!shader?.vertexShaderPrelude) return;
 
@@ -527,6 +584,16 @@ export function createSatelliteLayer(id: string): CustomLayerInterface & {
         gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
         gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.DYNAMIC_DRAW);
         dirty = false;
+        moved = null;
+      }
+      if (moved !== null) {
+        if (moved < count) {
+          const o = moved * VERTEX_STRIDE;
+          packPosition(vertices, o, points[moved], exaggeration);
+          gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+          gl.bufferSubData(gl.ARRAY_BUFFER, o * 4, vertices, o, 3);
+        }
+        moved = null;
       }
       if (count === 0) return;
 

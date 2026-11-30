@@ -2,7 +2,12 @@ name: CI
 
 on:
   push:
+    branches: [master]
   pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -10,6 +15,7 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       GEO_API_ENABLED: 'false'
     steps:
@@ -19,6 +25,7 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      - run: npx tsc --noEmit
       # Pre-existing global lint exhausts Node's heap even at 8 GB; restore it once fixed.
       - run: npx eslint src/app/api/local-layers src/lib/local-geo-api.ts src/lib/local-geo-api.test.ts
       - run: npm test

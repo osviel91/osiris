@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { mapRecord, streamKind, sample, type OpenCctvRecord } from './opencctv';
+import { mapRecord, streamKind, sample, idsInBox, TURKEY_BOX, type OpenCctvRecord } from './opencctv';
 
 /** A representative row from /api/cameras/batch. */
 const sampleRow: OpenCctvRecord = {
@@ -72,6 +72,41 @@ describe('mapRecord', () => {
     expect(mapRecord({ ...sampleRow, id: undefined })).toBeNull();
   });
 
+  it('serves a still through the proxy when the browser cannot load it directly', () => {
+    // Plain http: an https page blocks it as mixed content.
+    const cam = mapRecord({
+      ...sampleRow,
+      feed_type: 'image',
+      feed_url: 'http://infobanjirjps.selangor.gov.my/InfoBanjir.WebAdmin/CCTV_Image/14.jpg',
+    });
+    expect(cam?.feed_url).toBe('/api/cctv/proxy?url=http%3A%2F%2Finfobanjirjps.selangor.gov.my%2FInfoBanjir.WebAdmin%2FCCTV_Image%2F14.jpg');
+    // Everything else is loaded straight from the source.
+    expect(mapRecord({ ...sampleRow, feed_type: 'image', feed_url: 'https://cam.example/1.jpg' })?.feed_url).toBe('https://cam.example/1.jpg');
+  });
+
+  it('drops a camera pointed at its operator’s "offline" placeholder', () => {
+    expect(mapRecord({
+      ...sampleRow,
+      feed_type: 'image',
+      feed_url: 'https://c5.fgies.com/sd-klp/offCam/KLP-03.jpg',
+    })).toBeNull();
+  });
+
+  it('drops a camera whose feed is one of OpenCCTV’s own link schemes', () => {
+    expect(mapRecord({ ...sampleRow, id: 'singapore-4712', feed_type: 'image', feed_url: 'singapore://4712' })).toBeNull();
+    expect(mapRecord({ ...sampleRow, id: 'jma-volcam-20301', feed_type: 'image', feed_url: 'jma-volcam://20301' })).toBeNull();
+    expect(mapRecord({ ...sampleRow, feed_type: 'iframe', feed_url: 'ipcamlive://mypefkosmainbeach' })).toBeNull();
+  });
+
+  it('leaves Via Lietuva cameras to lithuania.ts, so none lands twice', () => {
+    expect(mapRecord({
+      ...sampleRow,
+      id: 'eismoinfo-1072',
+      feed_type: 'image',
+      feed_url: 'https://eismoinfo.lt/eismoinfo-backend/image-provider/camera/last?id=1072',
+    })).toBeNull();
+  });
+
   it('falls back through name, city, then a placeholder', () => {
     expect(mapRecord({ ...sampleRow, name: null })?.name).toBe('Seoul');
     expect(mapRecord({ ...sampleRow, name: null, city: null })?.name).toBe('Camera');
@@ -96,5 +131,26 @@ describe('sample', () => {
     const picked = sample(Array.from({ length: 100 }, (_, i) => i), 10);
     expect(picked[0]).toBe(0);
     expect(picked[picked.length - 1]).toBeGreaterThan(80);
+  });
+});
+
+describe('idsInBox', () => {
+  const index = {
+    ids: ['konya', 'balikesir', 'tbilisi', 'tehran', 'seoul'],
+    lats: [37.87, 39.65, 41.72, 35.69, 37.50],
+    lngs: [32.48, 27.88, 44.79, 51.39, 127.03],
+  };
+  const westAsia = { minLat: 5, maxLat: 56, minLng: 25, maxLng: 92 };
+
+  it('gives Turkey every camera in its box', () => {
+    expect(idsInBox(index, TURKEY_BOX)).toEqual(['konya', 'balikesir', 'tbilisi']);
+  });
+
+  it('leaves the Turkey box out of West Asia, so no camera is sent twice', () => {
+    expect(idsInBox(index, westAsia, TURKEY_BOX)).toEqual(['tehran']);
+  });
+
+  it('copes with a missing index', () => {
+    expect(idsInBox(undefined, TURKEY_BOX)).toEqual([]);
   });
 });

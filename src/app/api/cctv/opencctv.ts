@@ -1,6 +1,6 @@
 import { stealthFetch } from '@/lib/stealthFetch';
 import { cachedSource } from '@/lib/sourceCache';
-import type { CctvCamera, CctvStreamType } from './types';
+import { proxiedImageUrl, type CctvCamera, type CctvStreamType } from './types';
 
 /**
  * OSIRIS — Asian cameras via the OpenCCTV directory.
@@ -50,6 +50,39 @@ const REGIONS: Record<string, { bounds: Bounds; cap: number }> = {
   westasia: { bounds: { minLat: 5, maxLat: 56, minLng: 25, maxLng: 92 }, cap: 600 },
 };
 
+/**
+ * Turkey takes every camera OpenCCTV has inside its box, not a share of the
+ * West Asia sample. Most are the cities' own streams (Balıkesir, Konya, Ankara
+ * and Istanbul's districts), and a stride across all of West and Central Asia
+ * left about 80 of them. This is the box the route uses to decide a viewer is
+ * over Turkey, so it also holds the edges of its neighbours; westasia skips it,
+ * so no camera lands twice (the route does not dedupe across regions).
+ */
+export const TURKEY_BOX: Bounds = { minLat: 35.5, maxLat: 42.5, minLng: 25.5, maxLng: 45 };
+const TURKEY_CAP = 2000;
+
+function inside(b: Bounds, lat: number, lng: number): boolean {
+  return lat > b.minLat && lat < b.maxLat && lng > b.minLng && lng < b.maxLng;
+}
+
+/**
+ * Hosts another module already fetches in full. The westasia box reaches west
+ * to 25°E, which takes in eastern Lithuania, and OpenCCTV republishes Via
+ * Lietuva's cameras — so without this each one lands on the map twice: once
+ * here, and once from lithuania.ts, which carries the whole live set. Japan's
+ * river cameras are the same: japan-rivers.ts takes every one river.go.jp lists.
+ */
+const COVERED_ELSEWHERE = ['eismoinfo.lt', 'cam.river.go.jp'];
+
+function coveredElsewhere(url: string): boolean {
+  try {
+    const host = new URL(url).hostname;
+    return COVERED_ELSEWHERE.some(h => host === h || host.endsWith('.' + h));
+  } catch {
+    return false;
+  }
+}
+
 /** The index, as three parallel arrays. */
 interface MarkerIndex {
   ids?: string[];
@@ -91,6 +124,15 @@ export function mapRecord(rec: OpenCctvRecord): CctvCamera | null {
 
   const url = rec.feed_url?.trim();
   if (!url) return null;
+  /* Some rows carry OpenCCTV's own link schemes (singapore://4712,
+     jma-volcam://20301, ipcamlive://…) that only its site can resolve. A
+     browser cannot load them, so the pin could only ever show a dead feed. */
+  if (!/^https?:\/\//i.test(url)) return null;
+  if (coveredElsewhere(url)) return null;
+  /* Malaysia's LLM cameras point at the operator's own "camera offline"
+     placeholder while a camera is down, and that path 404s. A pin that can
+     only ever show a broken image is worse than no pin. */
+  if (/\/offcam\//i.test(url)) return null;
 
   const kind = streamKind(rec.feed_type);
   if (!kind) return null;
@@ -114,7 +156,7 @@ export function mapRecord(rec: OpenCctvRecord): CctvCamera | null {
     city: rec.city?.trim() || '',
     country: rec.country?.trim() || '',
     /* A still is a feed_url; everything else is a stream the player picks up. */
-    ...(kind === 'jpg' ? { feed_url: url } : { stream_url: url, stream_type: kind }),
+    ...(kind === 'jpg' ? { feed_url: proxiedImageUrl(url) } : { stream_url: url, stream_type: kind }),
     source: rec.source?.trim() ? `OpenCCTV / ${rec.source.trim()}` : 'OpenCCTV',
   };
 }
@@ -167,22 +209,25 @@ const markerIndex = cachedSource('opencctv-index', async (): Promise<MarkerIndex
   return [index];
 });
 
-function loader(region: string, bounds: Bounds, cap: number) {
+/** The index's ids inside `bounds`, leaving out any inside `skip`. */
+export function idsInBox(index: MarkerIndex | undefined, bounds: Bounds, skip?: Bounds): string[] {
+  const ids = index?.ids ?? [];
+  const lats = index?.lats ?? [];
+  const lngs = index?.lngs ?? [];
+
+  const out: string[] = [];
+  for (let i = 0; i < ids.length; i++) {
+    if (!inside(bounds, lats[i], lngs[i])) continue;
+    if (skip && inside(skip, lats[i], lngs[i])) continue;
+    out.push(ids[i]);
+  }
+  return out;
+}
+
+function loader(region: string, bounds: Bounds, cap: number, skip?: Bounds) {
   return async (): Promise<CctvCamera[]> => {
     const [index] = await markerIndex();
-    const ids = index?.ids ?? [];
-    const lats = index?.lats ?? [];
-    const lngs = index?.lngs ?? [];
-
-    const inRegion: string[] = [];
-    for (let i = 0; i < ids.length; i++) {
-      const lat = lats[i];
-      const lng = lngs[i];
-      if (lat > bounds.minLat && lat < bounds.maxLat &&
-          lng > bounds.minLng && lng < bounds.maxLng) {
-        inRegion.push(ids[i]);
-      }
-    }
+    const inRegion = idsInBox(index, bounds, skip);
 
     const wanted = sample(inRegion, cap);
     const chunks: string[][] = [];
@@ -208,4 +253,5 @@ function loader(region: string, bounds: Bounds, cap: number) {
 
 export const fetchEastAsiaCameras = cachedSource('eastasia', loader('East Asia', REGIONS.eastasia.bounds, REGIONS.eastasia.cap));
 export const fetchSeAsiaCameras = cachedSource('seasia', loader('Southeast Asia', REGIONS.seasia.bounds, REGIONS.seasia.cap));
-export const fetchWestAsiaCameras = cachedSource('westasia', loader('West & Central Asia', REGIONS.westasia.bounds, REGIONS.westasia.cap));
+export const fetchWestAsiaCameras = cachedSource('westasia', loader('West & Central Asia', REGIONS.westasia.bounds, REGIONS.westasia.cap, TURKEY_BOX));
+export const fetchTurkeyBoxCameras = cachedSource('opencctv-turkey', loader('Turkey', TURKEY_BOX, TURKEY_CAP));
