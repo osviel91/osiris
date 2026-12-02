@@ -24,6 +24,9 @@ RUN addgroup --system --gid 1001 nodejs && \
 COPY --from=builder /app/public ./public
 COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
 COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
+# The upstream CCTV snapshot writes /app/.cache/cctv-catalog.json at runtime.
+# /app is root-owned; grant only this directory to the unprivileged server.
+RUN mkdir -p /app/.cache && chown nextjs:nodejs /app/.cache
 
 USER nextjs
 EXPOSE 3000
