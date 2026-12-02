@@ -14,12 +14,20 @@ afterEach(() => {
 });
 
 describe('GET /api/basemap without a tile server', () => {
-  it('serves no style and sends nobody to another map source', async () => {
-    const res = await get('style');
+  it('falls back to the existing CARTO proxy for the style, without caching a redirect', async () => {
+    const res = await get('style', { host: 'localhost:3000' });
+    expect(res.status).toBe(307);
+    expect(res.headers.get('cache-control')).toBe('no-store');
+    const location = new URL(res.headers.get('location')!);
+    expect(location.origin).toBe('http://localhost:3000');
+    expect(location.pathname).toBe('/api/proxy-tiles');
+    expect(location.searchParams.get('url')).toBe('https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json');
+  });
+
+  it('does not redirect arbitrary paths or allow arbitrary proxy URLs', async () => {
+    const res = await get('style/https:%2F%2Fevil.example', { host: 'localhost:3000' });
     expect(res.status).toBe(503);
     expect(res.headers.get('location')).toBeNull();
-    expect(res.headers.get('cache-control')).toBe('no-store');
-    expect((await res.json()).error).toMatch(/BASEMAP_URL/);
   });
 
   it('serves no tiles', async () => {

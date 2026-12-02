@@ -93,6 +93,14 @@ export async function GET(req: Request, { params }: { params: Promise<{ path: st
   const configured = !!server && /^https?:\/\//.test(server) && TILESET.test(tileset);
 
   if (!configured) {
+    // Existing installs may not have a Martin server or a world-map tileset.
+    // Keep the map usable through the already deployed CARTO proxy rather than
+    // returning an unusable style; never proxy arbitrary input from this route.
+    if (path.length === 1 && path[0] === 'style') {
+      const fallback = new URL('/api/proxy-tiles', req.url);
+      fallback.searchParams.set('url', 'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json');
+      return NextResponse.redirect(fallback, { status: 307, headers: { 'Cache-Control': 'no-store' } });
+    }
     return NextResponse.json(
       { error: 'No tile server is set up: set BASEMAP_URL and BASEMAP_TILESET (see .env.example).' },
       { status: 503, headers: { 'Cache-Control': 'no-store' } },
