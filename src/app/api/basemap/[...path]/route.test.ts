@@ -18,10 +18,12 @@ describe('GET /api/basemap without a tile server', () => {
     const res = await get('style', { host: 'localhost:3000' });
     expect(res.status).toBe(307);
     expect(res.headers.get('cache-control')).toBe('no-store');
-    const location = new URL(res.headers.get('location')!);
-    expect(location.origin).toBe('http://localhost:3000');
-    expect(location.pathname).toBe('/api/proxy-tiles');
-    expect(location.searchParams.get('url')).toBe('https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json');
+    const location = res.headers.get('location')!;
+    expect(location.startsWith('/api/proxy-tiles?')).toBe(true);
+    expect(new URL(location, 'http://192.168.31.144:3005').origin).toBe('http://192.168.31.144:3005');
+    const parsed = new URL(location, 'http://192.168.31.144:3005');
+    expect(parsed.pathname).toBe('/api/proxy-tiles');
+    expect(parsed.searchParams.get('url')).toBe('https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json');
   });
 
   it('does not redirect arbitrary paths or allow arbitrary proxy URLs', async () => {
