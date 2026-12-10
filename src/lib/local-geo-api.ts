@@ -137,6 +137,7 @@ export function buildLocalFeatureQuery(search: URLSearchParams): string {
     const value = search.get(key);
     if (value !== null) query.set(key, value);
   }
+  if (search.has('bbox') && !search.has('simplify')) query.set('simplify', '0.001');
   return query.toString();
 }
 
