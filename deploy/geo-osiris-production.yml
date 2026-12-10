@@ -39,6 +39,7 @@ services:
       GEO_ADMIN_TOKEN: ${GEO_ADMIN_TOKEN}
       GEO_APPROVE_TOKEN: ${GEO_APPROVE_TOKEN}
       ADMIN_PROXY_SECRET: ${ADMIN_PROXY_SECRET}
+      ADMIN_PUBLIC_ORIGIN: https://geo-admin.osviel.duckdns.org:8443
       AUTHELIA_PORTAL_URL: https://auth.osviel.duckdns.org/
     depends_on:
       - geo-api
