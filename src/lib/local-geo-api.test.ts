@@ -146,6 +146,18 @@ describe('local feature pages', () => {
     expect(query.has('status')).toBe(false);
   });
 
+  it('defaults bbox requests to presentation simplification', () => {
+    const query = new URLSearchParams(buildLocalFeatureQuery(new URLSearchParams('bbox=-180,-90,180,90&limit=500')));
+
+    expect(query.get('simplify')).toBe('0.001');
+  });
+
+  it('does not default simplification when the query has no bbox', () => {
+    const query = new URLSearchParams(buildLocalFeatureQuery(new URLSearchParams('limit=500')));
+
+    expect(query.get('simplify')).toBeNull();
+  });
+
   it('fetches a feature page through the bounded endpoint', async () => {
     process.env.GEO_API_ENABLED = 'true';
     process.env.GEO_API_URL = 'http://geo-api:8000';

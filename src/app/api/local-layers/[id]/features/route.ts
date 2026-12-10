@@ -6,6 +6,10 @@ export function toLocalFeaturePageResponse(page: LocalFeaturePage) {
   return { ...page.geojson, next_cursor: page.nextCursor };
 }
 
+function isTimeoutError(error: unknown): boolean {
+  return error instanceof DOMException && error.name === 'TimeoutError';
+}
+
 export const dynamic = 'force-dynamic';
 
 export async function GET(request: Request, { params }: { params: Promise<{ id: string }> }) {
@@ -19,7 +23,10 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
   try {
     const search = new URL(request.url).searchParams;
     return NextResponse.json(toLocalFeaturePageResponse(await getLocalLayerFeatures(id, search)));
-  } catch {
+  } catch (error) {
+    if (isTimeoutError(error)) {
+      return NextResponse.json({ error: 'Local data request timed out' }, { status: 504 });
+    }
     return NextResponse.json({ error: 'Local data unavailable' }, { status: 502 });
   }
 }
