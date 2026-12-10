@@ -4,6 +4,9 @@ on:
   push:
     branches: [master]
     tags: ["v*.*.*"]
+    paths-ignore:
+      - deploy/geo-osiris-production.yml
+      - .github/workflows/docker-publish.yml
   workflow_dispatch:
 
 # Two quick pushes to master must not race to overwrite the `latest` tag.
