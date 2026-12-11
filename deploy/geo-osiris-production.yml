@@ -2,7 +2,7 @@ name: geo-osiris
 
 services:
   geo-api:
-    image: ghcr.io/osviel91/geo-osiris-api@sha256:a4236e585c8233b0b92e1148924efc0bac9ad3d7bcde77a326c5b5826b813171
+    image: ghcr.io/osviel91/geo-osiris-api@sha256:61dcac5a91669139553ec8830fa65cf05752b2b7f736480abd8a9fdf317bc1c8
     platform: linux/amd64
     container_name: osiris-geo-api
     restart: unless-stopped
