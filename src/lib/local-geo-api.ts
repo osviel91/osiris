@@ -173,10 +173,29 @@ export async function getLocalLayer(id: string): Promise<LocalFeatureCollection>
   return collection;
 }
 
-export async function getLocalLayerFeatures(id: string, search: URLSearchParams): Promise<LocalFeaturePage> {
+export async function getLocalLayerFeatures(
+  id: string,
+  search: URLSearchParams,
+  timings?: { upstream_ms: number; normalization_ms: number },
+): Promise<LocalFeaturePage> {
   if (!isLocalLayerId(id)) throw new Error('Invalid local layer id');
   const query = buildLocalFeatureQuery(search);
-  const page = normalizeLocalFeaturePage(await fetchGeoApi(`api/v1/layers/${id}/features${query ? `?${query}` : ''}`));
+  const path = `api/v1/layers/${id}/features${query ? `?${query}` : ''}`;
+  const upstreamStart = timings ? performance.now() : 0;
+  let payload: unknown;
+  try {
+    payload = await fetchGeoApi(path);
+  } finally {
+    if (timings) timings.upstream_ms = performance.now() - upstreamStart;
+  }
+
+  const normalizationStart = timings ? performance.now() : 0;
+  let page: LocalFeaturePage | null;
+  try {
+    page = normalizeLocalFeaturePage(payload);
+  } finally {
+    if (timings) timings.normalization_ms = performance.now() - normalizationStart;
+  }
   if (!page) throw new Error('Geo API returned invalid GeoJSON');
   return page;
 }

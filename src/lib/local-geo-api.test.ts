@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildLocalFeatureQuery, getLocalLayer, getLocalLayerFeatures, getLocalLayers, isLocalLayerId, normalizeLocalFeatureCollection, normalizeLocalFeaturePage, normalizeLocalLayers } from './local-geo-api';
 import { GET as listLayers } from '@/app/api/local-layers/route';
 import { GET as getLayer } from '@/app/api/local-layers/[id]/route';
+import { GET as getFeatures } from '@/app/api/local-layers/[id]/features/route';
 
 const layersFixture = {
   layers: [{ id: 'aemet', name: 'AEMET stations', description: 'Backend-provided weather stations', endpoint: '/layers/aemet' }],
@@ -23,6 +24,7 @@ function response(body: unknown, ok = true) {
 }
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   delete process.env.GEO_API_ENABLED;
   delete process.env.GEO_API_URL;
@@ -156,6 +158,43 @@ describe('local feature pages', () => {
     const query = new URLSearchParams(buildLocalFeatureQuery(new URLSearchParams('limit=500')));
 
     expect(query.get('simplify')).toBeNull();
+  });
+
+  it('times fetch, JSON consumption and normalization without logging request or page data', async () => {
+    process.env.GEO_API_ENABLED = 'true';
+    process.env.GEO_API_URL = 'http://geo-api:8000';
+    const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+    let now = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    vi.stubGlobal('fetch', async () => {
+      now += 3;
+      return { ok: true, json: async () => {
+        await Promise.resolve();
+        now += 5;
+        return { ...featureFixture, get next_cursor() { now += 2; return null; } };
+      } };
+    });
+    const request = new Request('http://admin.test/api/local-layers/aemet/features?bbox=1,2,3,4&cursor=secret&token=private');
+    const result = await getFeatures(request, { params: Promise.resolve({ id: 'aemet' }) });
+
+    expect(result.status).toBe(200);
+    expect(await result.json()).toEqual({ ...featureFixture, next_cursor: null });
+    expect(info.mock.calls).toEqual([[expect.any(String)]]);
+    expect(JSON.parse(info.mock.calls[0][0])).toEqual({
+      event: 'local_layer_bbox_timing', layer_id: 'aemet', status: 200, feature_count: 3,
+      upstream_ms: 8, normalization_ms: 2, response_build_ms: 0, route_ms: 10,
+    });
+  });
+
+  it('retains elapsed upstream time when reading the body times out', async () => {
+    process.env.GEO_API_URL = 'http://geo-api:8000';
+    const timeout = new DOMException('private timeout', 'TimeoutError');
+    let now = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    vi.stubGlobal('fetch', async () => ({ ok: true, json: async () => { now += 7; throw timeout; } }));
+    const timings = { upstream_ms: 0, normalization_ms: 0 };
+    await expect(getLocalLayerFeatures('aemet', new URLSearchParams('bbox=1,2,3,4'), timings)).rejects.toBe(timeout);
+    expect(timings).toEqual({ upstream_ms: 7, normalization_ms: 0 });
   });
 
   it('fetches a feature page through the bounded endpoint', async () => {
