@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { LocalFeatureCollection, LocalFeaturePage, LocalLayerMetadata } from './local-geo-api';
-import { bboxParam, bufferedBbox, isViewportLayer, loadViewportPages, shouldStartViewportLoad, simplifyForZoom, ViewportLoader, viewportKey } from './local-layer-viewport';
+import { bboxParam, bufferedBbox, isViewportLayer, loadViewportPages, shouldStartViewportLoad, simplifyForZoom, VIEWPORT_MAX_PAGES, VIEWPORT_PAGE_LIMIT, ViewportLoader, viewportKey } from './local-layer-viewport';
 
 const pointLayer: LocalLayerMetadata = { id: 'points', name: 'Points', description: '', geometryTypes: ['Point'], featureCount: 12 };
 const bigPointLayer: LocalLayerMetadata = { id: 'many', name: 'Many', description: '', geometryTypes: ['Point'], featureCount: 900 };
@@ -70,6 +70,21 @@ describe('page assembly', () => {
     expect(fetchPage).toHaveBeenCalledTimes(3);
     expect(result.geojson.features).toHaveLength(3);
   });
+
+  it('uses smaller pages while preserving the previous aggregate feature cap', async () => {
+    const fetchPage = vi.fn(async ({ limit }: { limit: number }): Promise<LocalFeaturePage> => {
+      expect(limit).toBe(250);
+      return {
+        geojson: { type: 'FeatureCollection', features: [feature('x')] },
+        nextCursor: null,
+      };
+    });
+
+    await loadViewportPages(fetchPage, { signal: new AbortController().signal });
+
+    expect(fetchPage).toHaveBeenCalledTimes(1);
+    expect(VIEWPORT_PAGE_LIMIT * VIEWPORT_MAX_PAGES).toBe(4000);
+  });
 });
 
 describe('ViewportLoader', () => {
@@ -134,12 +149,13 @@ describe('ViewportLoader', () => {
     expect(loader.isCurrent('current')).toBe(true);
   });
 
-  it('reports a failed page after preserving responsibility for cached data to the caller', async () => {
+  it('keeps a failed viewport key current to suppress automatic retries', async () => {
     const loader = new ViewportLoader();
     const result = await loader.load({ key: 'error', fetchPage: async () => { throw new Error('offline'); } });
 
     expect(result.status).toBe('failed');
-    expect(loader.isCurrent('error')).toBe(false);
+    expect(loader.isCurrent('error')).toBe(true);
+    expect(shouldStartViewportLoad({ enabled: true, loading: false }, loader, 'error')).toBe(false);
   });
 
   it('handles rapid viewport changes without allowing an older request to win', async () => {
@@ -156,14 +172,23 @@ describe('ViewportLoader', () => {
     expect(loader.isCurrent('c')).toBe(true);
   });
 
-  it('reports failure and allows a retry', async () => {
+  it('allows retry after an explicit reset', async () => {
     const loader = new ViewportLoader();
 
     const failing = await loader.load({ key: 'k', fetchPage: async () => { throw new Error('boom'); } });
     expect(failing.status).toBe('failed');
+    expect(loader.isCurrent('k')).toBe(true);
 
-    const retry = await loader.load({ key: 'k', fetchPage: async () => ({ geojson: { type: 'FeatureCollection', features: [feature('a')] }, nextCursor: null }) });
+    const retryPage = vi.fn(async (): Promise<LocalFeaturePage> => ({ geojson: { type: 'FeatureCollection', features: [feature('a')] }, nextCursor: null }));
+    expect((await loader.load({ key: 'k', fetchPage: retryPage })).status).toBe('skipped');
+    expect(retryPage).not.toHaveBeenCalled();
+
+    loader.cancel();
+    expect(shouldStartViewportLoad({ enabled: true, loading: false }, loader, 'k')).toBe(true);
+
+    const retry = await loader.load({ key: 'k', fetchPage: retryPage });
     expect(retry.status).toBe('loaded');
+    expect(retryPage).toHaveBeenCalledTimes(1);
   });
 
   it('clears state on cancel', async () => {

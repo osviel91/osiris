@@ -3,8 +3,10 @@ import type { LocalFeatureCollection, LocalFeaturePage, LocalLayerMetadata } fro
 export type Bounds = { west: number; south: number; east: number; north: number };
 
 export const VIEWPORT_POINT_MAX_FEATURES = 500;
-export const VIEWPORT_PAGE_LIMIT = 500;
-export const VIEWPORT_MAX_PAGES = 8;
+// Smaller polygon pages stay below the BFF's 10s upstream timeout while
+// preserving its previous 4,000-feature viewport cap.
+export const VIEWPORT_PAGE_LIMIT = 250;
+export const VIEWPORT_MAX_PAGES = 16;
 export const VIEWPORT_BBOX_PADDING = 0.15;
 export const VIEWPORT_PRECISION = 6;
 
@@ -132,7 +134,8 @@ export class ViewportLoader {
       if (version !== this.version) return { status: 'aborted' };
       return { status: 'loaded', geojson };
     } catch (error) {
-      if (version === this.version) this.lastKey = null;
+      // Keep the failed key current so a state update cannot trigger an
+      // immediate retry loop. cancel() or a changed viewport permits retry.
       const aborted = error instanceof Error && error.name === 'AbortError';
       return version !== this.version || aborted ? { status: 'aborted' } : { status: 'failed' };
     }
