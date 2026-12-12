@@ -59,7 +59,7 @@ import {
   shouldStartViewportLoad,
   ViewportLoader,
   viewportKey,
-  VIEWPORT_PAGE_LIMIT,
+  viewportPageOptions,
   VIEWPORT_PRECISION,
   type Bounds,
 } from '@/lib/local-layer-viewport';
@@ -621,9 +621,10 @@ export default function Dashboard() {
           if (!current || current.loading) return prev;
           return { ...prev, [id]: { ...current, loading: true, error: undefined } };
         });
+        const pageOptions = viewportPageOptions(layer.metadata);
         void loader.load({
           key,
-          limit: VIEWPORT_PAGE_LIMIT,
+          ...pageOptions,
           fetchPage: ({ cursor, limit, signal }) => {
             const query = new URLSearchParams({
               bbox: bboxParam(bbox),

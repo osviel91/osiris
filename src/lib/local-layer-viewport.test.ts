@@ -1,6 +1,21 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { LocalFeatureCollection, LocalFeaturePage, LocalLayerMetadata } from './local-geo-api';
-import { bboxParam, bufferedBbox, isViewportLayer, loadViewportPages, shouldStartViewportLoad, simplifyForZoom, VIEWPORT_MAX_PAGES, VIEWPORT_PAGE_LIMIT, ViewportLoader, viewportKey } from './local-layer-viewport';
+import {
+  bboxParam,
+  bufferedBbox,
+  isViewportLayer,
+  loadViewportPages,
+  shouldStartViewportLoad,
+  simplifyForZoom,
+  VIEWPORT_MAX_FEATURES,
+  VIEWPORT_POINT_MAX_PAGES,
+  VIEWPORT_POINT_PAGE_LIMIT,
+  VIEWPORT_POLYGON_MAX_PAGES,
+  VIEWPORT_POLYGON_PAGE_LIMIT,
+  ViewportLoader,
+  viewportKey,
+  viewportPageOptions,
+} from './local-layer-viewport';
 
 const pointLayer: LocalLayerMetadata = { id: 'points', name: 'Points', description: '', geometryTypes: ['Point'], featureCount: 12 };
 const bigPointLayer: LocalLayerMetadata = { id: 'many', name: 'Many', description: '', geometryTypes: ['Point'], featureCount: 900 };
@@ -71,19 +86,23 @@ describe('page assembly', () => {
     expect(result.geojson.features).toHaveLength(3);
   });
 
-  it('uses smaller pages while preserving the previous aggregate feature cap', async () => {
+  it('keeps point paging unchanged and uses smaller polygon pages with the same cap', async () => {
+    expect(viewportPageOptions(bigPointLayer)).toEqual({ limit: 500, maxPages: 8 });
+    expect(viewportPageOptions(areaLayer)).toEqual({ limit: 100, maxPages: 40 });
+
     const fetchPage = vi.fn(async ({ limit }: { limit: number }): Promise<LocalFeaturePage> => {
-      expect(limit).toBe(250);
+      expect(limit).toBe(100);
       return {
         geojson: { type: 'FeatureCollection', features: [feature('x')] },
         nextCursor: null,
       };
     });
 
-    await loadViewportPages(fetchPage, { signal: new AbortController().signal });
+    await loadViewportPages(fetchPage, { ...viewportPageOptions(areaLayer), signal: new AbortController().signal });
 
     expect(fetchPage).toHaveBeenCalledTimes(1);
-    expect(VIEWPORT_PAGE_LIMIT * VIEWPORT_MAX_PAGES).toBe(4000);
+    expect(VIEWPORT_POINT_PAGE_LIMIT * VIEWPORT_POINT_MAX_PAGES).toBe(VIEWPORT_MAX_FEATURES);
+    expect(VIEWPORT_POLYGON_PAGE_LIMIT * VIEWPORT_POLYGON_MAX_PAGES).toBe(VIEWPORT_MAX_FEATURES);
   });
 });
 

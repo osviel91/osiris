@@ -3,10 +3,13 @@ import type { LocalFeatureCollection, LocalFeaturePage, LocalLayerMetadata } fro
 export type Bounds = { west: number; south: number; east: number; north: number };
 
 export const VIEWPORT_POINT_MAX_FEATURES = 500;
-// Smaller polygon pages stay below the BFF's 10s upstream timeout while
-// preserving its previous 4,000-feature viewport cap.
-export const VIEWPORT_PAGE_LIMIT = 250;
-export const VIEWPORT_MAX_PAGES = 16;
+// Polygon payloads are more expensive to materialize than points. Keep their
+// requests smaller without changing the aggregate viewport feature cap.
+export const VIEWPORT_MAX_FEATURES = 4000;
+export const VIEWPORT_POINT_PAGE_LIMIT = 500;
+export const VIEWPORT_POINT_MAX_PAGES = VIEWPORT_MAX_FEATURES / VIEWPORT_POINT_PAGE_LIMIT;
+export const VIEWPORT_POLYGON_PAGE_LIMIT = 100;
+export const VIEWPORT_POLYGON_MAX_PAGES = VIEWPORT_MAX_FEATURES / VIEWPORT_POLYGON_PAGE_LIMIT;
 export const VIEWPORT_BBOX_PADDING = 0.15;
 export const VIEWPORT_PRECISION = 6;
 
@@ -20,6 +23,14 @@ export function isViewportLayer(metadata: LocalLayerMetadata): boolean {
   if (!geometryTypes || geometryTypes.length === 0) return false;
   if (!geometryTypes.every((type) => type === 'Point')) return true;
   return featureCount === undefined || featureCount > VIEWPORT_POINT_MAX_FEATURES;
+}
+
+/** Use smaller pages for non-point geometries while retaining a 4,000-feature cap. */
+export function viewportPageOptions(metadata: LocalLayerMetadata): { limit: number; maxPages: number } {
+  const pointOnly = metadata.geometryTypes?.length && metadata.geometryTypes.every((type) => type === 'Point');
+  return pointOnly
+    ? { limit: VIEWPORT_POINT_PAGE_LIMIT, maxPages: VIEWPORT_POINT_MAX_PAGES }
+    : { limit: VIEWPORT_POLYGON_PAGE_LIMIT, maxPages: VIEWPORT_POLYGON_MAX_PAGES };
 }
 
 /** Coarse zoom-derived simplification in WGS84 degrees; 0 disables it. */
@@ -64,8 +75,8 @@ export async function loadViewportPages(
   fetchPage: ViewportPageLoader,
   options: { limit?: number; maxPages?: number; signal: AbortSignal },
 ): Promise<{ geojson: LocalFeatureCollection; pages: number }> {
-  const limit = options.limit ?? VIEWPORT_PAGE_LIMIT;
-  const maxPages = options.maxPages ?? VIEWPORT_MAX_PAGES;
+  const limit = options.limit ?? VIEWPORT_POINT_PAGE_LIMIT;
+  const maxPages = options.maxPages ?? VIEWPORT_POINT_MAX_PAGES;
   const features: LocalFeatureCollection['features'] = [];
   let cursor: string | null = null;
   let pages = 0;
