@@ -562,26 +562,28 @@ function LayerPanel({ data, activeLayers, setActiveLayers, isMobile, theme = 'co
           </button>
           <AnimatePresence>
             {localDataOpen && (
-              <motion.div initial={{ opacity: 0, x: -8, filter: 'blur(4px)' }} animate={{ opacity: 1, x: 0, filter: 'blur(0px)' }} exit={{ opacity: 0, x: -4, filter: 'blur(2px)' }} transition={{ duration: 0.18, ease: 'easeOut' }} className="absolute left-[52px] top-1/2 -translate-y-1/2 min-w-[220px] rounded-xl p-3 z-[100] pointer-events-auto" style={{ background: 'rgba(0,0,0,0.6)', backdropFilter: 'blur(40px) saturate(1.5)', WebkitBackdropFilter: 'blur(40px) saturate(1.5)', border: '1px solid rgba(255,255,255,0.06)', boxShadow: '0 8px 32px rgba(0,0,0,0.5)' }}>
+              <motion.div initial={{ opacity: 0, x: -8, filter: 'blur(4px)' }} animate={{ opacity: 1, x: 0, filter: 'blur(0px)' }} exit={{ opacity: 0, x: -4, filter: 'blur(2px)' }} transition={{ duration: 0.18, ease: 'easeOut' }} className="absolute left-[52px] top-1/2 -translate-y-1/2 w-[min(22rem,calc(100vw-4rem))] max-h-[calc(100dvh-2rem)] flex flex-col overflow-hidden rounded-xl p-3 z-[100] pointer-events-auto sm:w-auto sm:min-w-[220px] sm:max-w-[calc(100vw-4rem)]" style={{ background: 'rgba(0,0,0,0.6)', backdropFilter: 'blur(40px) saturate(1.5)', WebkitBackdropFilter: 'blur(40px) saturate(1.5)', border: '1px solid rgba(255,255,255,0.06)', boxShadow: '0 8px 32px rgba(0,0,0,0.5)' }}>
                 <div className="flex items-center gap-2 mb-2.5 pb-1.5 border-b border-white/[0.04]">
                   <span className="text-[10px] font-mono tracking-[0.2em] uppercase text-white/35 flex-1">LOCAL DATA</span>
                   {pinnedGroup === localDataLabel && <button onClick={() => setPinnedGroup(null)} aria-label="Close" className="px-1.5 py-0.5 rounded text-[10px] font-mono text-white/40 hover:text-white hover:bg-white/10 transition-colors">✕</button>}
                 </div>
-                {localDataUnavailable ? <span className="text-[10px] font-mono text-white/30">UNAVAILABLE</span> : <div className="flex flex-col gap-0.5">{localLayers.map(layer => (
-                  <div key={layer.metadata.id} className="flex items-center gap-1">
-                    <button onClick={() => onToggleLocalLayer?.(layer.metadata.id)} aria-pressed={layer.enabled} className="flex-1 flex items-center gap-3 px-1 py-1.5 rounded-md hover:bg-white/[0.05] transition-colors cursor-pointer text-left focus:outline-none focus-visible:ring-1 focus-visible:ring-white/30">
-                      <ToggleSwitch active={layer.enabled} />
-                      <span className={`text-[11px] font-mono uppercase tracking-wider flex-1 ${layer.enabled ? 'text-white/70' : 'text-white/35'}`}>{layer.metadata.name}<span className="block mt-0.5 text-[9px] normal-case tracking-normal text-white/35">{layer.loading ? 'Loading...' : layer.error || layer.metadata.description}</span></span>
-                      {layer.geojson && <span className="text-[10px] font-mono tabular-nums text-white/20">{layer.geojson.features.length}</span>}
-                    </button>
-                    {colorPicker(layer)}
-                    {(layer.geojson || layer.error) && (
-                      <button onClick={() => onRefreshLocalLayer?.(layer.metadata.id)} disabled={layer.loading} aria-label={`Refresh ${layer.metadata.name}`} title="Refresh from Geo Hub" className="p-1 rounded-md text-white/30 hover:text-white/80 hover:bg-white/[0.08] disabled:opacity-40 disabled:cursor-not-allowed transition-colors">
-                        <RefreshCw className={`w-3 h-3 ${layer.loading ? 'animate-spin' : ''}`} />
+                <div role="region" aria-label="Local data sources" tabIndex={0} className="min-h-0 max-h-[min(60vh,calc(100dvh-6rem))] overflow-y-auto overscroll-contain styled-scrollbar">
+                  {localDataUnavailable ? <span className="text-[10px] font-mono text-white/30">UNAVAILABLE</span> : <div className="flex flex-col gap-0.5">{localLayers.map(layer => (
+                    <div key={layer.metadata.id} className="flex items-center gap-1">
+                      <button onClick={() => onToggleLocalLayer?.(layer.metadata.id)} aria-pressed={layer.enabled} className="flex-1 flex items-center gap-3 px-1 py-1.5 rounded-md hover:bg-white/[0.05] transition-colors cursor-pointer text-left focus:outline-none focus-visible:ring-1 focus-visible:ring-white/30">
+                        <ToggleSwitch active={layer.enabled} />
+                        <span className={`text-[11px] font-mono uppercase tracking-wider flex-1 ${layer.enabled ? 'text-white/70' : 'text-white/35'}`}>{layer.metadata.name}<span className="block mt-0.5 text-[9px] normal-case tracking-normal text-white/35">{layer.loading ? 'Loading...' : layer.error || layer.metadata.description}</span></span>
+                        {layer.geojson && <span className="text-[10px] font-mono tabular-nums text-white/20">{layer.geojson.features.length}</span>}
                       </button>
-                    )}
-                  </div>
-                ))}</div>}
+                      {colorPicker(layer)}
+                      {(layer.geojson || layer.error) && (
+                        <button onClick={() => onRefreshLocalLayer?.(layer.metadata.id)} disabled={layer.loading} aria-label={`Refresh ${layer.metadata.name}`} title="Refresh from Geo Hub" className="p-1 rounded-md text-white/30 hover:text-white/80 hover:bg-white/[0.08] disabled:opacity-40 disabled:cursor-not-allowed transition-colors">
+                          <RefreshCw className={`w-3 h-3 ${layer.loading ? 'animate-spin' : ''}`} />
+                        </button>
+                      )}
+                    </div>
+                  ))}</div>}
+                </div>
               </motion.div>
             )}
           </AnimatePresence>
